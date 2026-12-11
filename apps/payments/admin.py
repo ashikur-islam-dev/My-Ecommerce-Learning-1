@@ -1,6 +1,12 @@
+
 from django.contrib import admin
 
-from .models import Payment, Refund
+from .models import (
+    Payment,
+    Refund,
+    StockReservation,
+    StockReservationItem,
+)
 
 
 @admin.register(Payment)
@@ -47,3 +53,28 @@ class RefundAdmin(admin.ModelAdmin):
         "updated_at",
         "reviewed_at",
     )
+
+
+@admin.register(StockReservation)
+class StockReservationAdmin(admin.ModelAdmin):
+    list_display = (
+        "id",
+        "payment",
+        "status",
+        "expires_at",
+        "created_at",
+    )
+    list_filter = ("status",)
+    readonly_fields = ("created_at", "updated_at")
+
+
+@admin.register(StockReservationItem)
+class StockReservationItemAdmin(admin.ModelAdmin):
+    list_display = (
+        "id",
+        "reservation",
+        "variant",
+        "quantity",
+        "created_at",
+    )
+    readonly_fields = ("created_at", "updated_at")

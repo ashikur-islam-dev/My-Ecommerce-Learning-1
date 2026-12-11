@@ -49,6 +49,13 @@ class Payment(BaseModel):
         null=True,
         blank=True,
     )
+
+    gateway_validation_id = models.CharField(
+        max_length=100,
+        unique=True,
+        null=True,
+        blank=True,
+    )
     amount = models.DecimalField(
         max_digits=12,
         decimal_places=2,
@@ -62,7 +69,15 @@ class Payment(BaseModel):
         choices=Status.choices,
         default=Status.PENDING,
     )
+    
     validated_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
+
+    checkout_data = models.JSONField(default=dict)
+
+    expires_at = models.DateTimeField(
         null=True,
         blank=True,
     )
@@ -120,3 +135,50 @@ class Refund(BaseModel):
 
     def __str__(self):
         return f"Refund #{self.pk} - {self.status}"
+
+
+class StockReservation(BaseModel):
+    class Status(models.TextChoices):
+        ACTIVE = "active", "Active"
+        RELEASED = "released", "Released"
+        CONSUMED = "consumed", "Consumed"
+
+    payment = models.OneToOneField(
+        Payment,
+        on_delete=models.PROTECT,
+        related_name="stock_reservation",
+    )
+    status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.ACTIVE,
+    )
+    expires_at = models.DateTimeField()
+
+    def __str__(self):
+        return f"Reservation #{self.pk} - {self.status}"
+
+
+class StockReservationItem(BaseModel):
+    reservation = models.ForeignKey(
+        StockReservation,
+        on_delete=models.CASCADE,
+        related_name="items",
+    )
+    variant = models.ForeignKey(
+        "catalog.Variant",
+        on_delete=models.PROTECT,
+        related_name="stock_reservations",
+    )
+    quantity = models.PositiveIntegerField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["reservation", "variant"],
+                name="unique_reservation_variant",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.variant} x {self.quantity}"
