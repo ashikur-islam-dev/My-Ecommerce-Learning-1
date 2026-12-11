@@ -22,6 +22,18 @@ SECRET_KEY = env("SECRET_KEY")
 DEBUG = env.bool("DEBUG", default=False)
 ALLOWED_HOSTS = env.list("ALLOWED_HOSTS", default=[])
 
+# SSLCommerz Configuration
+
+SSLCOMMERZ_STORE_ID = env("SSLCOMMERZ_STORE_ID")
+SSLCOMMERZ_STORE_PASSWORD = env("SSLCOMMERZ_STORE_PASSWORD")
+
+SSLCOMMERZ_IS_SANDBOX = env.bool(
+    "SSLCOMMERZ_IS_SANDBOX",
+    default=True,
+)
+
+SSLCOMMERZ_TIMEOUT = 30
+
 if DEBUG:
     ALLOWED_HOSTS.extend(["testserver", "127.0.0.1", "localhost"])
 
