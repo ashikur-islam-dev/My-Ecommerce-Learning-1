@@ -8,6 +8,7 @@ from django.utils import timezone
 import requests
 
 from django.conf import settings
+from urllib.parse import urlparse
 
 from rest_framework.exceptions import ValidationError
 from apps.orders.models import Order
@@ -375,7 +376,7 @@ def create_checkout_payment(
 
     payment = Payment.objects.create(
         user=user,
-        transaction_id=f"RONGORA-{uuid.uuid4().hex.upper()}",
+        transaction_id=f"RONGORA-{uuid.uuid4().hex[:22].upper()}",
         amount=total_amount,
         currency="BDT",
         checkout_data=checkout_data,
@@ -389,24 +390,39 @@ def create_checkout_payment(
 
 
 
+
 def validate_sslcommerz_payment(*, payment, val_id):
     """
     Validate a payment directly with SSLCommerz.
-    This function does not mark the payment as successful
+
+    Verifies:
+        - Payment eligibility
+        - Gateway response status
+        - Transaction ID
+        - Validation ID
+        - Store ID (when returned)
+        - Payment amount
+        - Payment currency
+        - Risk level
+
+    This function does not mark payment as successful
     or create an order.
     """
 
-    if not val_id or len(val_id) > 50:
-        raise ValidationError("Invalid SSLCommerz validation ID.")
+    if (
+        not isinstance(val_id, str)
+        or not val_id.strip()
+        or len(val_id) > 50
+    ):
+        raise ValidationError(
+            "Invalid SSLCommerz validation ID."
+        )
 
     if payment.status != Payment.Status.PENDING:
         raise ValidationError("Payment is not pending.")
 
     if payment.gateway != Payment.Gateway.SSLCOMMERZ:
         raise ValidationError("Unsupported payment gateway.")
-
-    if not payment.expires_at or payment.expires_at <= timezone.now():
-        raise ValidationError("Payment reservation has expired.")
 
     if settings.SSLCOMMERZ_IS_SANDBOX:
         validation_url = (
@@ -440,44 +456,118 @@ def validate_sslcommerz_payment(*, payment, val_id):
         )
 
     if not isinstance(data, dict):
-        raise ValidationError("Invalid SSLCommerz response.")
+        raise ValidationError(
+            "Invalid SSLCommerz response."
+        )
 
-    if data.get("status") not in ("VALID", "VALIDATED"):
-        raise ValidationError("SSLCommerz payment is not valid.")
+    gateway_status = str(
+        data.get("status", "")
+    ).upper()
+
+    if gateway_status not in {"VALID", "VALIDATED"}:
+        raise ValidationError(
+            "SSLCommerz payment is not valid."
+        )
 
     if data.get("tran_id") != payment.transaction_id:
-        raise ValidationError("Transaction ID mismatch.")
+        raise ValidationError(
+            "Transaction ID mismatch."
+        )
 
     if data.get("val_id") != val_id:
-        raise ValidationError("Validation ID mismatch.")
-
-    try:
-        gateway_amount = Decimal(str(data["amount"])).quantize(
-            Decimal("0.01")
+        raise ValidationError(
+            "Validation ID mismatch."
         )
+
+    # Verify Store ID when the gateway returns it.
+    gateway_store_id = data.get("store_id")
+
+    if (
+        gateway_store_id
+        and str(gateway_store_id)
+        != str(settings.SSLCOMMERZ_STORE_ID)
+    ):
+        raise ValidationError(
+            "SSLCommerz store ID mismatch."
+        )
+
+    # Validate payment amount.
+    try:
+        gateway_amount = Decimal(
+            str(data["amount"])
+        ).quantize(Decimal("0.01"))
+
+        expected_amount = Decimal(
+            str(payment.amount)
+        ).quantize(Decimal("0.01"))
+
     except (KeyError, InvalidOperation, TypeError, ValueError):
-        raise ValidationError("Invalid payment amount from gateway.")
-
-    try:
-        expected_amount = Decimal(str(payment.amount)).quantize(
-            Decimal("0.01")
+        raise ValidationError(
+            "Invalid payment amount from gateway."
         )
-    except (InvalidOperation, TypeError, ValueError):
-        raise ValidationError("Invalid expected payment amount.")
 
     if (
         not gateway_amount.is_finite()
         or not expected_amount.is_finite()
         or gateway_amount != expected_amount
     ):
-        raise ValidationError("Payment amount mismatch.")
+        raise ValidationError(
+            "Payment amount mismatch."
+        )
 
-    if data.get("currency") != payment.currency:
-        raise ValidationError("Payment currency mismatch.")
+    # Validate currency.
+    gateway_currency = str(
+        data.get("currency", "")
+    ).upper()
+
+    if gateway_currency != payment.currency.upper():
+        raise ValidationError(
+            "Payment currency mismatch."
+        )
+
+    # Validate gateway risk level.
+    risk_level = str(
+        data.get("risk_level", "")
+    ).strip()
+
+    if risk_level not in {"0", "1"}:
+        raise ValidationError(
+            "Missing or invalid SSLCommerz risk level."
+        )
 
     return data
 
 
+def mark_payment_for_review(*, payment, gateway_data, val_id, reason):
+    """
+    Keep a gateway-confirmed payment for manual reconciliation.
+    Never create an order or release stock automatically.
+    """
+
+    payment.status = Payment.Status.REVIEW_REQUIRED
+    payment.review_reason = reason
+    payment.risk_level = str(
+        gateway_data.get("risk_level", "")
+    ).strip()
+    payment.gateway_validation_id = val_id
+    payment.gateway_transaction_id = (
+        gateway_data.get("bank_tran_id") or None
+    )
+    payment.validated_at = timezone.now()
+
+    payment.save(
+        update_fields=[
+            "status",
+            "review_reason",
+            "risk_level",
+            "gateway_validation_id",
+            "gateway_transaction_id",
+            "validated_at",
+            "updated_at",
+        ]
+    )
+
+    return None
 
 
 
@@ -503,7 +593,9 @@ def process_successful_payment(*, payment_id, val_id):
         raise ValidationError(
             "Successful payment has no linked order. Manual reconciliation required."
         )
-
+    if payment.status == Payment.Status.REVIEW_REQUIRED:
+        return None
+    
     # Verify directly with SSLCommerz outside the DB transaction.
     gateway_data = validate_sslcommerz_payment(
         payment=payment,
@@ -530,6 +622,20 @@ def process_successful_payment(*, payment_id, val_id):
         if payment.status != Payment.Status.PENDING:
             raise ValidationError("Payment is not pending.")
 
+        risk_level = str(
+            gateway_data.get("risk_level", "")
+        ).strip()
+
+        if risk_level == "1":
+            return mark_payment_for_review(
+                payment=payment,
+                gateway_data=gateway_data,
+                val_id=val_id,
+                reason="gateway_risk_review",
+            )
+
+        payment.risk_level = risk_level
+        
         # Recheck the verified gateway response against locked payment.
         if gateway_data.get("tran_id") != payment.transaction_id:
             raise ValidationError("Transaction ID mismatch.")
@@ -563,19 +669,35 @@ def process_successful_payment(*, payment_id, val_id):
                 .get(payment=payment)
             )
         except StockReservation.DoesNotExist:
-            raise ValidationError("Stock reservation does not exist.")
+            return mark_payment_for_review(
+                payment=payment,
+                gateway_data=gateway_data,
+                val_id=val_id,
+                reason="reservation_missing",
+            )
 
         if reservation.status != StockReservation.Status.ACTIVE:
-            raise ValidationError("Stock reservation is not active.")
+            return mark_payment_for_review(
+                payment=payment,
+                gateway_data=gateway_data,
+                val_id=val_id,
+                reason="reservation_not_active",
+            )
 
         now = timezone.now()
 
         if (
-            reservation.expires_at <= now
+            reservation.expires_at is None
+            or reservation.expires_at <= now
             or payment.expires_at is None
             or payment.expires_at <= now
         ):
-            raise ValidationError("Stock reservation has expired.")
+            return mark_payment_for_review(
+                payment=payment,
+                gateway_data=gateway_data,
+                val_id=val_id,
+                reason="reservation_expired",
+            )
 
         # Validate immutable checkout snapshot.
         checkout_data = payment.checkout_data
@@ -630,6 +752,7 @@ def process_successful_payment(*, payment_id, val_id):
 
         # Validate snapshot items and compare them with reserved stock.
         snapshot_quantities = {}
+        calculated_subtotal = Decimal("0.00")
 
         for item in items_snapshot:
             try:
@@ -668,11 +791,32 @@ def process_successful_payment(*, payment_id, val_id):
             if variant_id in snapshot_quantities:
                 raise ValidationError("Duplicate variant in checkout snapshot.")
 
+            calculated_subtotal += line_total
+            
             snapshot_quantities[variant_id] = {
                 "product_id": product_id,
                 "quantity": quantity,
             }
 
+            calculated_subtotal = calculated_subtotal.quantize(
+                Decimal("0.01")
+            )
+
+            if calculated_subtotal != subtotal:
+                raise ValidationError(
+                    "Checkout subtotal does not match item totals."
+                )
+
+            expected_total = (
+                subtotal - discount_amount + delivery_fee + tip_amount
+            ).quantize(Decimal("0.01"))
+
+            if expected_total != total_amount:
+                raise ValidationError(
+                    "Checkout total does not match its components."
+                )
+        
+        
         reservation_items = list(
             reservation.items.select_for_update()
             .order_by("variant_id")
@@ -782,6 +926,10 @@ def process_successful_payment(*, payment_id, val_id):
         payment.gateway_transaction_id = (
             gateway_data.get("bank_tran_id") or None
         )
+        
+        payment.risk_level = risk_level
+        payment.review_reason = ""
+        
         payment.validated_at = now
 
         payment.save(
@@ -792,7 +940,144 @@ def process_successful_payment(*, payment_id, val_id):
                 "gateway_transaction_id",
                 "validated_at",
                 "updated_at",
+                "risk_level",
+                "review_reason",
             ]
         )
 
         return order
+
+
+def create_sslcommerz_session(*, payment, payload):
+    with transaction.atomic():
+        locked_payment = (
+            Payment.objects
+            .select_for_update()
+            .get(pk=payment.pk)
+        )
+
+        if locked_payment.status != Payment.Status.PENDING:
+            raise ValidationError("Payment is not pending.")
+
+        # Reuse an existing gateway session.
+        if locked_payment.gateway_page_url:
+            return {
+                "status": "SUCCESS",
+                "GatewayPageURL": locked_payment.gateway_page_url,
+                "sessionkey": locked_payment.gateway_session_key,
+                "reused": True,
+            }
+
+        if (
+            not locked_payment.expires_at
+            or locked_payment.expires_at <= timezone.now()
+        ):
+            raise ValidationError("Payment reservation has expired.")
+
+        if locked_payment.gateway != Payment.Gateway.SSLCOMMERZ:
+            raise ValidationError("Unsupported payment gateway.")
+
+        if settings.SSLCOMMERZ_IS_SANDBOX:
+            gateway_url = (
+                "https://sandbox.sslcommerz.com/gwprocess/v4/api.php"
+            )
+        else:
+            gateway_url = (
+                "https://securepay.sslcommerz.com/gwprocess/v4/api.php"
+            )
+
+        try:
+            response = requests.post(
+                gateway_url,
+                data=payload,
+                timeout=settings.SSLCOMMERZ_TIMEOUT,
+            )
+            response.raise_for_status()
+            gateway_data = response.json()
+
+        except (requests.RequestException, ValueError):
+            return {
+                "status": "UNKNOWN",
+                "detail": (
+                    "Could not confirm gateway response. "
+                    "Payment reconciliation is required."
+                ),
+            }
+
+        if not isinstance(gateway_data, dict):
+            return {
+                "status": "UNKNOWN",
+                "detail": "Invalid gateway response.",
+            }
+
+        gateway_status = str(
+            gateway_data.get("status", "")
+        ).upper()
+
+        if gateway_status in {"FAILED", "FAIL", "CANCELLED"}:
+            locked_payment.status = Payment.Status.FAILED
+            locked_payment.save(
+                update_fields=["status", "updated_at"]
+            )
+
+            release_stock_reservation(payment=locked_payment)
+
+            return {
+                "status": "FAILED",
+                "detail": "SSLCommerz rejected the payment session.",
+            }
+
+        if gateway_status != "SUCCESS":
+            return {
+                "status": "UNKNOWN",
+                "detail": "Gateway session status is uncertain.",
+            }
+
+        gateway_page_url = gateway_data.get("GatewayPageURL")
+        session_key = gateway_data.get("sessionkey", "")
+
+        if not gateway_page_url:
+            return {
+                "status": "UNKNOWN",
+                "detail": "Gateway session URL is missing.",
+            }
+
+        parsed_url = urlparse(gateway_page_url)
+
+        allowed_hosts = {
+            "sandbox.sslcommerz.com",
+            "securepay.sslcommerz.com",
+        }
+
+        if (
+            parsed_url.scheme != "https"
+            or parsed_url.hostname not in allowed_hosts
+            or parsed_url.username
+            or parsed_url.password
+            or len(gateway_page_url) > 500
+            or len(session_key) > 100
+        ):
+            return {
+                "status": "UNKNOWN",
+                "detail": "Gateway returned an invalid session URL.",
+            }
+
+        locked_payment.gateway_page_url = gateway_page_url
+        locked_payment.gateway_session_key = session_key
+        locked_payment.session_created_at = timezone.now()
+
+        locked_payment.save(
+            update_fields=[
+                "gateway_page_url",
+                "gateway_session_key",
+                "session_created_at",
+                "updated_at",
+            ]
+        )
+
+        return {
+            "status": "SUCCESS",
+            "GatewayPageURL": gateway_page_url,
+            "sessionkey": session_key,
+            "reused": False,
+        }
