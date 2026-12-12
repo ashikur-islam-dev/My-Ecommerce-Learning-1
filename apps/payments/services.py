@@ -595,7 +595,7 @@ def process_successful_payment(*, payment_id, val_id):
         )
     if payment.status == Payment.Status.REVIEW_REQUIRED:
         return None
-    
+
     # Verify directly with SSLCommerz outside the DB transaction.
     gateway_data = validate_sslcommerz_payment(
         payment=payment,
@@ -635,7 +635,7 @@ def process_successful_payment(*, payment_id, val_id):
             )
 
         payment.risk_level = risk_level
-        
+
         # Recheck the verified gateway response against locked payment.
         if gateway_data.get("tran_id") != payment.transaction_id:
             raise ValidationError("Transaction ID mismatch.")
@@ -792,7 +792,7 @@ def process_successful_payment(*, payment_id, val_id):
                 raise ValidationError("Duplicate variant in checkout snapshot.")
 
             calculated_subtotal += line_total
-            
+
             snapshot_quantities[variant_id] = {
                 "product_id": product_id,
                 "quantity": quantity,
@@ -815,8 +815,8 @@ def process_successful_payment(*, payment_id, val_id):
                 raise ValidationError(
                     "Checkout total does not match its components."
                 )
-        
-        
+
+
         reservation_items = list(
             reservation.items.select_for_update()
             .order_by("variant_id")
@@ -926,10 +926,10 @@ def process_successful_payment(*, payment_id, val_id):
         payment.gateway_transaction_id = (
             gateway_data.get("bank_tran_id") or None
         )
-        
+
         payment.risk_level = risk_level
         payment.review_reason = ""
-        
+
         payment.validated_at = now
 
         payment.save(

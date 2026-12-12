@@ -57,7 +57,7 @@ class Payment(BaseModel):
         null=True,
         blank=True,
     )
-    
+
     gateway_session_key = models.CharField(
         max_length=100,
         blank=True,
@@ -74,7 +74,7 @@ class Payment(BaseModel):
         null=True,
         blank=True,
     )
-    
+
     amount = models.DecimalField(
         max_digits=12,
         decimal_places=2,
@@ -88,7 +88,7 @@ class Payment(BaseModel):
         choices=Status.choices,
         default=Status.PENDING,
     )
-    
+
     validated_at = models.DateTimeField(
         null=True,
         blank=True,
@@ -104,13 +104,13 @@ class Payment(BaseModel):
         null=True,
         blank=True,
     )
-    
+
     review_reason = models.CharField(
         max_length=100,
         blank=True,
         default="",
     )
-    
+
     checkout_data = models.JSONField(default=dict)
 
     expires_at = models.DateTimeField(
