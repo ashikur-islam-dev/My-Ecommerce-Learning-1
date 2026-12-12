@@ -2,6 +2,8 @@ import uuid
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 
+from apps.orders.models import Order, OrderItem
+
 from django.db import transaction
 from django.db.models import F
 from django.utils import timezone
@@ -11,10 +13,8 @@ from django.conf import settings
 from urllib.parse import urlparse
 
 from rest_framework.exceptions import ValidationError
-from apps.orders.models import Order
 from apps.cart.models import Cart, CartItem, Coupon
 from apps.catalog.models import Variant
-from apps.orders.models import Order, OrderItem
 
 
 from .models import (
@@ -610,7 +610,10 @@ def process_successful_payment(*, payment_id, val_id):
             .get(pk=payment_id)
         )
 
-        # Another callback may have completed while we contacted gateway.
+                # Another callback may have changed the payment state.
+        if payment.status == Payment.Status.REVIEW_REQUIRED:
+            return None
+
         if payment.status == Payment.Status.SUCCESS:
             if payment.order_id:
                 return payment.order
@@ -817,10 +820,10 @@ def process_successful_payment(*, payment_id, val_id):
                 )
 
 
-        reservation_items = list(
-            reservation.items.select_for_update()
-            .order_by("variant_id")
-        )
+            reservation_items = list(
+                reservation.items.select_for_update()
+                .order_by("variant_id")
+            )
 
         reserved_quantities = {
             item.variant_id: item.quantity

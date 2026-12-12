@@ -194,12 +194,7 @@ class StockReservation(BaseModel):
     def __str__(self):
         return f"Reservation #{self.pk} - {self.status}"
 
-class Status(models.TextChoices):
-    PENDING = "pending", "Pending"
-    SUCCESS = "success", "Success"
-    FAILED = "failed", "Failed"
-    CANCELLED = "cancelled", "Cancelled"
-    REVIEW_REQUIRED = "review_required", "Review Required"
+
 
 class StockReservationItem(BaseModel):
     reservation = models.ForeignKey(
