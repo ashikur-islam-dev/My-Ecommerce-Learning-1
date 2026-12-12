@@ -37,7 +37,10 @@ SSLCOMMERZ_TIMEOUT = 30
 if DEBUG:
     ALLOWED_HOSTS.extend(["testserver", "127.0.0.1", "localhost"])
 
-
+SSLCOMMERZ_CALLBACK_BASE_URL = env(
+    "SSLCOMMERZ_CALLBACK_BASE_URL",
+    default="",
+)
 
 # Application definition
 
