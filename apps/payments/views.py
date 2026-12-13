@@ -1,13 +1,14 @@
 from decimal import Decimal
 from urllib.parse import urlparse
 
+
 from django.conf import settings
 from django.db import transaction
 from django.shortcuts import get_object_or_404
 
 from rest_framework import status
 from rest_framework.exceptions import ValidationError
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -19,6 +20,9 @@ from .services import (
     create_checkout_payment,
     create_sslcommerz_session,
     release_stock_reservation,
+    process_successful_payment,
+    reconcile_sslcommerz_transaction,
+    verify_sslcommerz_ipn_signature,
 )
 
 
@@ -93,6 +97,11 @@ class CheckoutAPIView(APIView):
             customer_name = customer_address.full_name
             customer_phone = customer_address.phone_number
             customer_city = customer_address.city
+
+            if customer_phone != request.user.phone_number:
+                raise ValidationError(
+                    "Delivery address phone must match your verified account phone."
+                )
             customer_postcode = (
                 customer_address.postal_code or "0000"
             )
@@ -246,3 +255,173 @@ class CheckoutAPIView(APIView):
                 else status.HTTP_201_CREATED
             ),
         )
+
+
+
+class SSLCommerzCallbackBaseAPIView(APIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def get_payload(self, request):
+        payload = {}
+
+        for key in request.data:
+            if hasattr(request.data, "getlist"):
+                values = request.data.getlist(key)
+                if len(values) != 1:
+                    raise ValidationError(
+                        f"Duplicate callback parameter: {key}"
+                    )
+                payload[key] = values[0]
+            else:
+                value = request.data[key]
+                if not isinstance(value, str):
+                    raise ValidationError(
+                        f"Invalid callback parameter: {key}"
+                    )
+                payload[key] = value
+
+        return payload
+
+    def get_payment(self, payload):
+        tran_id = payload.get("tran_id")
+
+        if (
+            not isinstance(tran_id, str)
+            or not tran_id
+            or len(tran_id) > 100
+        ):
+            raise ValidationError("Invalid transaction ID.")
+
+        try:
+            return Payment.objects.get(
+                transaction_id=tran_id,
+                gateway=Payment.Gateway.SSLCOMMERZ,
+            )
+        except Payment.DoesNotExist:
+            raise ValidationError("Payment not found.")
+
+    def result_response(self, payment, result):
+        order = result.get("order")
+
+        return Response(
+            {
+                "payment_id": payment.pk,
+                "transaction_id": payment.transaction_id,
+                "status": result["status"],
+                "order_id": order.pk if order else None,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class SSLCommerzSuccessCallbackAPIView(SSLCommerzCallbackBaseAPIView):
+    def post(self, request):
+        payload = self.get_payload(request)
+        payment = self.get_payment(payload)
+
+        val_id = payload.get("val_id")
+
+        if not val_id:
+            result = reconcile_sslcommerz_transaction(
+                payment=payment
+            )
+            return self.result_response(payment, result)
+
+        order = process_successful_payment(
+            payment_id=payment.pk,
+            val_id=val_id,
+        )
+
+        return self.result_response(
+            payment,
+            {
+                "status": (
+                    "SUCCESS" if order else "REVIEW_REQUIRED"
+                ),
+                "order": order,
+            },
+        )
+
+
+class SSLCommerzFailCallbackAPIView(SSLCommerzCallbackBaseAPIView):
+    def post(self, request):
+        payload = self.get_payload(request)
+        payment = self.get_payment(payload)
+
+        # Never trust the browser's failure redirect.
+        result = reconcile_sslcommerz_transaction(
+            payment=payment
+        )
+
+        return self.result_response(payment, result)
+
+
+class SSLCommerzCancelCallbackAPIView(SSLCommerzCallbackBaseAPIView):
+    def post(self, request):
+        payload = self.get_payload(request)
+        payment = self.get_payment(payload)
+
+        # Never trust the browser's cancellation redirect.
+        result = reconcile_sslcommerz_transaction(
+            payment=payment
+        )
+
+        return self.result_response(payment, result)
+
+
+class SSLCommerzIPNAPIView(SSLCommerzCallbackBaseAPIView):
+    def post(self, request):
+        payload = self.get_payload(request)
+
+        if not verify_sslcommerz_ipn_signature(payload):
+            return Response(
+                {"detail": "Invalid IPN signature."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        payment = self.get_payment(payload)
+
+        # value_a was sent as the local payment ID at checkout.
+        value_a = payload.get("value_a")
+
+        if "value_a" in payload and value_a != str(payment.pk):
+            raise ValidationError("Payment reference mismatch.")
+
+        gateway_status = str(
+            payload.get("status", "")
+        ).upper()
+
+        if gateway_status not in {
+            "VALID",
+            "FAILED",
+            "CANCELLED",
+        }:
+            raise ValidationError("Invalid IPN transaction status.")
+
+        if gateway_status == "VALID":
+            val_id = payload.get("val_id")
+
+            if not val_id:
+                raise ValidationError(
+                    "IPN validation ID is missing."
+                )
+
+            order = process_successful_payment(
+                payment_id=payment.pk,
+                val_id=val_id,
+            )
+
+            result = {
+                "status": (
+                    "SUCCESS" if order else "REVIEW_REQUIRED"
+                ),
+                "order": order,
+            }
+        else:
+            # Query SSLCommerz independently before changing state.
+            result = reconcile_sslcommerz_transaction(
+                payment=payment
+            )
+
+        return self.result_response(payment, result)

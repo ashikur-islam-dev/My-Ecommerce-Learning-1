@@ -1,20 +1,26 @@
+
+import hashlib
+from decimal import Decimal
 from datetime import timedelta
 from unittest.mock import patch
 
-from django.utils import timezone
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.test import TestCase, override_settings
+from django.urls import reverse
+from django.utils import timezone
 
-from apps.payments.models import Payment, Refund
-from rest_framework.exceptions import ValidationError
 from requests.exceptions import Timeout
 
-from apps.vendors.models import VendorProfile
-from apps.catalog.models import Category, Product, Variant
+from rest_framework.exceptions import ValidationError
+from rest_framework.test import APITestCase
+
+from apps.accounts.models import Address
 from apps.cart.models import Cart, CartItem
+from apps.catalog.models import Category, Product, Variant
+from apps.orders.models import Order
+from apps.vendors.models import VendorProfile
 
-from .models import StockReservation
-
+from apps.payments.models import Payment, Refund, StockReservation
 from .services import (
     reserve_stock,
     release_stock_reservation,
@@ -23,22 +29,14 @@ from .services import (
     create_checkout_payment,
     create_sslcommerz_session,
     process_successful_payment,
+    verify_sslcommerz_ipn_signature,
+    query_sslcommerz_transaction,
+    finalize_gateway_failure,
+    reconcile_sslcommerz_transaction,
 )
 
-from apps.orders.models import Order
-from decimal import Decimal
-
-from rest_framework.test import APITestCase
-from django.urls import reverse
-from django.test import override_settings
-
-from apps.accounts.models import Address
-
-
-
-
-
 User = get_user_model()
+
 
 
 class PaymentModelTests(TestCase):
@@ -238,6 +236,25 @@ class CheckoutAPIViewTests(APITestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(Payment.objects.count(), 0)
 
+
+    def test_delivery_address_phone_must_match_verified_account_phone(self):
+        self.address.phone_number = "+8801700000099"
+        self.address.save(update_fields=["phone_number"])
+
+        response = self.client.post(
+            self.url,
+            self.checkout_payload(),
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(Payment.objects.count(), 0)
+
+        self.variant.refresh_from_db()
+        self.assertEqual(self.variant.stock, 10)
+
+
+
     @patch(
         "apps.payments.views.create_sslcommerz_session"
     )
@@ -349,7 +366,7 @@ class RefundModelTests(TestCase):
         self.assertEqual(refund.status, Refund.Status.PENDING)
         self.assertEqual(refund.payment, self.payment)
         self.assertIsNone(refund.reviewed_by)
-    
+
 
 
 
@@ -407,6 +424,61 @@ class StockReservationServiceTests(TestCase):
             transaction_id="RONGORA-RESERVATION-001",
             amount="200.00",
         )
+
+    @patch("apps.payments.services.requests.post")
+    def test_live_gateway_url_is_rejected_in_sandbox_mode(self, mock_post):
+        reserve_stock(payment=self.payment)
+
+        mock_post.return_value.json.return_value = {
+            "status": "SUCCESS",
+            "GatewayPageURL": (
+                "https://securepay.sslcommerz.com/gwprocess/v4/gw.php?Q=abc"
+            ),
+            "sessionkey": "SESSION-LIVE",
+        }
+
+        with override_settings(SSLCOMMERZ_IS_SANDBOX=True):
+            result = create_sslcommerz_session(
+                payment=self.payment,
+                payload={"tran_id": self.payment.transaction_id},
+            )
+
+        self.payment.refresh_from_db()
+        self.variant.refresh_from_db()
+
+        self.assertEqual(result["status"], "UNKNOWN")
+        self.assertEqual(self.payment.status, Payment.Status.PENDING)
+        self.assertEqual(self.variant.stock, 8)
+        self.assertFalse(self.payment.gateway_page_url)
+
+    @patch("apps.payments.services.requests.post")
+    def test_sandbox_gateway_url_is_rejected_in_live_mode(self, mock_post):
+        reserve_stock(payment=self.payment)
+
+        mock_post.return_value.json.return_value = {
+            "status": "SUCCESS",
+            "GatewayPageURL": (
+                "https://sandbox.sslcommerz.com/gwprocess/v4/gw.php?Q=abc"
+            ),
+            "sessionkey": "SESSION-SANDBOX",
+        }
+
+        with override_settings(SSLCOMMERZ_IS_SANDBOX=False):
+            result = create_sslcommerz_session(
+                payment=self.payment,
+                payload={"tran_id": self.payment.transaction_id},
+            )
+
+        self.payment.refresh_from_db()
+        self.variant.refresh_from_db()
+
+        self.assertEqual(result["status"], "UNKNOWN")
+        self.assertEqual(self.payment.status, Payment.Status.PENDING)
+        self.assertEqual(self.variant.stock, 8)
+        self.assertFalse(self.payment.gateway_page_url)
+
+
+
 
     def test_reserve_stock_reduces_available_stock(self):
         reservation = reserve_stock(payment=self.payment)
@@ -469,6 +541,66 @@ class StockReservationServiceTests(TestCase):
             StockReservation.Status.CONSUMED,
         )
 
+    @patch("apps.payments.services.requests.post")
+    def test_cancelled_session_response_keeps_stock_reserved(
+        self,
+        mock_post,
+    ):
+        reserve_stock(payment=self.payment)
+
+        mock_post.return_value.json.return_value = {
+            "status": "CANCELLED",
+        }
+
+        result = create_sslcommerz_session(
+            payment=self.payment,
+            payload={"tran_id": self.payment.transaction_id},
+        )
+
+        self.payment.refresh_from_db()
+        self.variant.refresh_from_db()
+        self.payment.stock_reservation.refresh_from_db()
+
+        self.assertEqual(result["status"], "UNKNOWN")
+        self.assertEqual(self.payment.status, Payment.Status.PENDING)
+        self.assertEqual(self.variant.stock, 8)
+        self.assertEqual(
+            self.payment.stock_reservation.status,
+            StockReservation.Status.ACTIVE,
+        )
+
+
+
+    @patch("apps.payments.services.requests.post")
+    def test_session_creation_is_not_repeated_after_attempt_starts(
+        self,
+        mock_post,
+    ):
+        reserve_stock(payment=self.payment)
+
+        self.payment.session_creation_started_at = timezone.now()
+        self.payment.save(
+            update_fields=["session_creation_started_at"]
+        )
+
+        result = create_sslcommerz_session(
+            payment=self.payment,
+            payload={"tran_id": self.payment.transaction_id},
+        )
+
+        self.assertEqual(result["status"], "UNKNOWN")
+        mock_post.assert_not_called()
+
+        self.variant.refresh_from_db()
+        self.payment.stock_reservation.refresh_from_db()
+
+        self.assertEqual(self.variant.stock, 8)
+        self.assertEqual(
+            self.payment.stock_reservation.status,
+            StockReservation.Status.ACTIVE,
+        )
+
+
     def test_consumed_reservation_cannot_be_released(self):
         reserve_stock(payment=self.payment)
 
@@ -499,7 +631,7 @@ class StockReservationServiceTests(TestCase):
             ).exists()
         )
 
-    
+
     def test_checkout_payment_creates_snapshot_and_reserves_stock(self):
         payment = create_checkout_payment(
             user=self.user,
@@ -963,7 +1095,91 @@ class PaymentSuccessProcessingTests(TestCase):
         )
         self.assertEqual(self.cart.items.count(), 0)
 
-    
+
+    @patch("apps.payments.services.requests.get")
+    def test_successful_payment_with_multiple_items(self, mock_get):
+        second_product = Product.objects.create(
+            vendor=self.vendor,
+            category=self.category,
+            name="Second Payment Product",
+            slug="second-payment-product",
+            price="150.00",
+            is_active=True,
+        )
+
+        second_variant = Variant.objects.create(
+            product=second_product,
+            size="L",
+            sku="PAYMENT-SUCCESS-L",
+            stock=5,
+        )
+
+        second_user = User.objects.create_user(
+            email="multi-payment@example.com",
+            password="TestPassword123!",
+            role="customer",
+        )
+
+        second_cart = Cart.objects.create(user=second_user)
+
+        CartItem.objects.create(
+            cart=second_cart,
+            product=self.product,
+            variant=self.variant,
+            quantity=2,
+        )
+
+        CartItem.objects.create(
+            cart=second_cart,
+            product=second_product,
+            variant=second_variant,
+            quantity=1,
+        )
+
+        payment = create_checkout_payment(
+            user=second_user,
+            delivery_method=Order.DeliveryMethod.PICKUP,
+        )
+
+        gateway_response = {
+            "status": "VALID",
+            "tran_id": payment.transaction_id,
+            "val_id": "MULTI-ITEM-VALIDATION-001",
+            "amount": "350.00",
+            "currency": "BDT",
+            "bank_tran_id": "MULTI-ITEM-BANK-001",
+            "risk_level": "0",
+        }
+
+        mock_get.return_value.json.return_value = gateway_response
+
+        order = process_successful_payment(
+            payment_id=payment.pk,
+            val_id="MULTI-ITEM-VALIDATION-001",
+        )
+
+        payment.refresh_from_db()
+        self.variant.refresh_from_db()
+        second_variant.refresh_from_db()
+
+        self.assertEqual(payment.status, Payment.Status.SUCCESS)
+        self.assertEqual(order.items.count(), 2)
+        self.assertEqual(order.subtotal, Decimal("350.00"))
+        self.assertEqual(order.total_amount, Decimal("350.00"))
+
+        self.assertEqual(self.variant.stock, 6)
+        self.assertEqual(second_variant.stock, 4)
+
+        self.assertEqual(
+            payment.stock_reservation.status,
+            StockReservation.Status.CONSUMED,
+        )
+        self.assertEqual(second_cart.items.count(), 0)
+
+
+
+
+
     @patch("apps.payments.services.requests.get")
     def test_risky_payment_goes_to_manual_review(self, mock_get):
         risky_response = {
@@ -990,8 +1206,8 @@ class PaymentSuccessProcessingTests(TestCase):
             "gateway_risk_review",
         )
         self.assertEqual(self.payment.risk_level, "1")
-    
-    
+
+
 
     @patch("apps.payments.services.requests.get")
     def test_missing_reservation_goes_to_manual_review(self, mock_get):
@@ -1016,8 +1232,8 @@ class PaymentSuccessProcessingTests(TestCase):
             self.payment.review_reason,
             "reservation_missing",
         )
-    
-    
+
+
     @patch("apps.payments.services.requests.get")
     def test_expired_reservation_goes_to_manual_review(self, mock_get):
         self.payment.stock_reservation.expires_at = (
@@ -1046,7 +1262,7 @@ class PaymentSuccessProcessingTests(TestCase):
             self.payment.review_reason,
             "reservation_expired",
         )
-    
+
     @patch("apps.payments.services.requests.get")
     def test_review_callback_is_idempotent(self, mock_get):
         risky_response = {
@@ -1075,10 +1291,10 @@ class PaymentSuccessProcessingTests(TestCase):
         )
         self.assertEqual(Order.objects.count(), 0)
         mock_get.assert_called_once()
-    
-    
-    
-    
+
+
+
+
     @patch("apps.payments.services.requests.get")
     def test_duplicate_callback_returns_existing_order(self, mock_get):
         mock_get.return_value.json.return_value = self.gateway_response
@@ -1163,3 +1379,419 @@ class PaymentSuccessProcessingTests(TestCase):
 
         self.assertEqual(cart_item.quantity, 3)
         self.assertEqual(self.cart.items.count(), 1)
+
+
+
+
+class SSLCommerzSecurityTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            email="security@example.com",
+            password="TestPassword123!",
+        )
+
+        self.payment = Payment.objects.create(
+            user=self.user,
+            transaction_id="RONGORA-SECURITY-001",
+            amount=Decimal("200.00"),
+        )
+
+    def build_signed_payload(self, fields):
+        fields = {
+            **fields,
+            "store_passwd": hashlib.md5(
+                b"test-store-password"
+            ).hexdigest(),
+        }
+
+        hash_string = "&".join(
+            f"{key}={fields[key]}"
+            for key in sorted(fields)
+        )
+
+        signature = hashlib.md5(
+            hash_string.encode("utf-8")
+        ).hexdigest()
+
+        return {
+            **{
+                key: value
+                for key, value in fields.items()
+                if key != "store_passwd"
+            },
+            "verify_key": ",".join(
+                key for key in fields if key != "store_passwd"
+            ),
+            "verify_sign": signature,
+        }
+
+    @override_settings(
+        SSLCOMMERZ_STORE_ID="test-store-id",
+        SSLCOMMERZ_STORE_PASSWORD="test-store-password",
+    )
+    def test_valid_ipn_signature(self):
+        fields = {
+            "tran_id": self.payment.transaction_id,
+            "status": "VALID",
+            "val_id": "VALIDATION-001",
+            "amount": "200.00",
+            "currency": "BDT",
+            "store_id": "test-store-id",
+        }
+
+        payload = self.build_signed_payload(fields)
+
+        self.assertTrue(
+            verify_sslcommerz_ipn_signature(payload)
+        )
+
+    @override_settings(
+        SSLCOMMERZ_STORE_ID="test-store-id",
+        SSLCOMMERZ_STORE_PASSWORD="test-store-password",
+    )
+    def test_ipn_signature_rejects_missing_critical_signed_field(self):
+        fields = {
+            "tran_id": self.payment.transaction_id,
+            "status": "VALID",
+            "val_id": "VALIDATION-001",
+            "amount": "200.00",
+            "currency": "BDT",
+            "store_id": "test-store-id",
+        }
+
+        del fields["amount"]
+
+        payload = self.build_signed_payload(fields)
+
+        self.assertFalse(
+            verify_sslcommerz_ipn_signature(payload)
+        )
+
+    @override_settings(
+        SSLCOMMERZ_STORE_ID="test-store-id",
+        SSLCOMMERZ_STORE_PASSWORD="test-store-password",
+    )
+    def test_ipn_signature_rejects_tampered_status(self):
+        fields = {
+            "tran_id": self.payment.transaction_id,
+            "status": "VALID",
+            "val_id": "VALIDATION-001",
+            "amount": "200.00",
+            "currency": "BDT",
+            "store_id": "test-store-id",
+        }
+
+        payload = self.build_signed_payload(fields)
+        payload["status"] = "FAILED"
+
+        self.assertFalse(
+            verify_sslcommerz_ipn_signature(payload)
+        )
+
+    @override_settings(
+        SSLCOMMERZ_STORE_ID="test-store-id",
+        SSLCOMMERZ_STORE_PASSWORD="test-store-password",
+    )
+    def test_ipn_signature_rejects_wrong_store_id(self):
+        fields = {
+            "tran_id": self.payment.transaction_id,
+            "status": "VALID",
+            "val_id": "VALIDATION-001",
+            "amount": "200.00",
+            "currency": "BDT",
+            "store_id": "wrong-store-id",
+        }
+
+        payload = self.build_signed_payload(fields)
+
+        self.assertFalse(
+            verify_sslcommerz_ipn_signature(payload)
+        )
+
+    @patch("apps.payments.services.requests.get")
+    def test_query_rejects_cancelled_status(self, mock_get):
+        mock_get.return_value.json.return_value = {
+            "APIConnect": "DONE",
+            "no_of_trans_found": 1,
+            "element": [
+                {
+                    "tran_id": self.payment.transaction_id,
+                    "status": "CANCELLED",
+                    "currency_type": "BDT",
+                    "currency_amount": "200.00",
+                }
+            ],
+        }
+
+        with self.assertRaises(ValidationError):
+            query_sslcommerz_transaction(
+                payment=self.payment
+            )
+
+    @patch("apps.payments.services.requests.get")
+    def test_query_rejects_transaction_count_mismatch(self, mock_get):
+        mock_get.return_value.json.return_value = {
+            "APIConnect": "DONE",
+            "no_of_trans_found": 2,
+            "element": [
+                {
+                    "tran_id": self.payment.transaction_id,
+                    "status": "PENDING",
+                    "currency_type": "BDT",
+                    "currency_amount": "200.00",
+                }
+            ],
+        }
+
+        with self.assertRaises(ValidationError):
+            query_sslcommerz_transaction(
+                payment=self.payment
+            )
+
+    def test_failure_finalization_rejects_cancelled_status(self):
+        with self.assertRaises(ValidationError):
+            finalize_gateway_failure(
+                payment=self.payment,
+                gateway_data={"status": "CANCELLED"},
+            )
+
+        self.payment.refresh_from_db()
+
+        self.assertEqual(
+            self.payment.status,
+            Payment.Status.PENDING,
+        )
+
+    @override_settings(
+        SSLCOMMERZ_STORE_ID="test-store-id",
+        SSLCOMMERZ_STORE_PASSWORD="test-store-password",
+    )
+    def test_ipn_signature_rejects_non_string_signed_value(self):
+        fields = {
+            "tran_id": self.payment.transaction_id,
+            "status": "VALID",
+            "val_id": "VALIDATION-001",
+            "amount": "200.00",
+            "currency": "BDT",
+            "store_id": "test-store-id",
+        }
+
+        payload = self.build_signed_payload(fields)
+        payload["amount"] = 200.00
+
+        self.assertFalse(
+            verify_sslcommerz_ipn_signature(payload)
+        )
+
+    @override_settings(
+        SSLCOMMERZ_STORE_ID="test-store-id",
+        SSLCOMMERZ_STORE_PASSWORD="test-store-password",
+    )
+    def test_ipn_signature_rejects_empty_critical_value(self):
+        fields = {
+            "tran_id": self.payment.transaction_id,
+            "status": "VALID",
+            "val_id": "VALIDATION-001",
+            "amount": "",
+            "currency": "BDT",
+            "store_id": "test-store-id",
+        }
+
+        payload = self.build_signed_payload(fields)
+
+        self.assertFalse(
+            verify_sslcommerz_ipn_signature(payload)
+        )
+
+    @patch("apps.payments.services.requests.get")
+    def test_query_rejects_non_list_elements(self, mock_get):
+        mock_get.return_value.json.return_value = {
+            "APIConnect": "DONE",
+            "no_of_trans_found": 1,
+            "element": None,
+        }
+
+        with self.assertRaises(ValidationError):
+            query_sslcommerz_transaction(
+                payment=self.payment
+            )
+
+
+
+class SSLCommerzCallbackAPIViewTests(APITestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            email="callback@example.com",
+            password="TestPassword123!",
+        )
+
+        self.payment = Payment.objects.create(
+            user=self.user,
+            transaction_id="RONGORA-CALLBACK-001",
+            amount=Decimal("200.00"),
+        )
+
+        self.success_url = reverse("sslcommerz-success")
+        self.fail_url = reverse("sslcommerz-fail")
+        self.cancel_url = reverse("sslcommerz-cancel")
+        self.ipn_url = reverse("sslcommerz-ipn")
+
+    @patch("apps.payments.views.process_successful_payment")
+    def test_success_callback_processes_validation_id(self, mock_process):
+        mock_process.return_value = None
+
+        response = self.client.post(
+            self.success_url,
+            {
+                "tran_id": self.payment.transaction_id,
+                "val_id": "VALIDATION-001",
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["status"], "REVIEW_REQUIRED")
+
+        mock_process.assert_called_once_with(
+            payment_id=self.payment.pk,
+            val_id="VALIDATION-001",
+        )
+
+    @patch("apps.payments.views.reconcile_sslcommerz_transaction")
+    def test_success_callback_without_validation_id_reconciles(
+        self,
+        mock_reconcile,
+    ):
+        mock_reconcile.return_value = {
+            "status": "PENDING",
+            "order": None,
+        }
+
+        response = self.client.post(
+            self.success_url,
+            {"tran_id": self.payment.transaction_id},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["status"], "PENDING")
+
+        mock_reconcile.assert_called_once_with(
+            payment=self.payment,
+        )
+
+    @patch("apps.payments.views.reconcile_sslcommerz_transaction")
+    def test_fail_callback_uses_gateway_reconciliation(
+        self,
+        mock_reconcile,
+    ):
+        mock_reconcile.return_value = {
+            "status": "PENDING",
+            "order": None,
+        }
+
+        response = self.client.post(
+            self.fail_url,
+            {
+                "tran_id": self.payment.transaction_id,
+                "status": "FAILED",
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["status"], "PENDING")
+
+        mock_reconcile.assert_called_once_with(
+            payment=self.payment,
+        )
+
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, Payment.Status.PENDING)
+
+    @patch("apps.payments.views.reconcile_sslcommerz_transaction")
+    def test_cancel_callback_uses_gateway_reconciliation(
+        self,
+        mock_reconcile,
+    ):
+        mock_reconcile.return_value = {
+            "status": "PENDING",
+            "order": None,
+        }
+
+        response = self.client.post(
+            self.cancel_url,
+            {
+                "tran_id": self.payment.transaction_id,
+                "status": "CANCELLED",
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["status"], "PENDING")
+
+        mock_reconcile.assert_called_once_with(
+            payment=self.payment,
+        )
+
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, Payment.Status.PENDING)
+
+    @patch("apps.payments.views.verify_sslcommerz_ipn_signature")
+    def test_ipn_rejects_invalid_signature(self, mock_verify):
+        mock_verify.return_value = False
+
+        response = self.client.post(
+            self.ipn_url,
+            {
+                "tran_id": self.payment.transaction_id,
+                "status": "VALID",
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, Payment.Status.PENDING)
+
+    @patch("apps.payments.views.verify_sslcommerz_ipn_signature")
+    def test_ipn_rejects_payment_reference_mismatch(self, mock_verify):
+        mock_verify.return_value = True
+
+        response = self.client.post(
+            self.ipn_url,
+            {
+                "tran_id": self.payment.transaction_id,
+                "status": "VALID",
+                "val_id": "VALIDATION-001",
+                "value_a": "999999",
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, Payment.Status.PENDING)
+
+    @patch("apps.payments.views.verify_sslcommerz_ipn_signature")
+    def test_ipn_rejects_empty_payment_reference(self, mock_verify):
+        mock_verify.return_value = True
+
+        response = self.client.post(
+            self.ipn_url,
+            {
+                "tran_id": self.payment.transaction_id,
+                "status": "VALID",
+                "val_id": "VALIDATION-001",
+                "value_a": "",
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, Payment.Status.PENDING)
