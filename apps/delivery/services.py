@@ -232,3 +232,369 @@ def set_driver_availability(*, profile, is_online):
     )
 
     return locked_profile
+
+
+# ============================================================
+# DELIVERY ASSIGNMENT AND SEQUENTIAL DRIVER OFFER SERVICES
+# ============================================================
+
+from datetime import timedelta
+
+
+OFFER_TIMEOUT_SECONDS = 60
+
+
+def _driver_is_eligible(profile, *, require_online=True):
+    """Check whether a driver can receive or accept a delivery."""
+    from apps.delivery.models import DeliveryAssignment
+
+    user = User.objects.select_for_update().filter(
+        pk=profile.user_id
+    ).first()
+
+    if user is None or not user.is_active or user.role != User.Role.DRIVER:
+        return False
+
+    if (
+        profile.application_status != DriverProfile.ApplicationStatus.APPROVED
+        or profile.kyc_status != DriverProfile.KYCStatus.VERIFIED
+    ):
+        return False
+
+    if require_online and not profile.is_online:
+        return False
+
+    busy = DeliveryAssignment.objects.filter(
+        driver=profile,
+        status__in=[
+            DeliveryAssignment.Status.ACCEPTED,
+            DeliveryAssignment.Status.PICKED_UP,
+            DeliveryAssignment.Status.ON_THE_WAY,
+        ],
+    ).exists()
+
+    return not busy
+
+
+@transaction.atomic
+def create_delivery_assignment_for_order(*, order):
+    """
+    Create one assignment after every order item has been shipped.
+    Repeated calls are safe because Order has a OneToOne assignment.
+    """
+    from apps.orders.models import Order, OrderItem
+    from .models import DeliveryAssignment
+
+    locked_order = Order.objects.select_for_update().get(pk=order.pk)
+
+    if locked_order.delivery_method != Order.DeliveryMethod.DELIVERY:
+        raise ValidationError("Pickup orders do not require driver assignment.")
+
+    items = OrderItem.objects.filter(order=locked_order)
+
+    if not items.exists():
+        raise ValidationError("An empty order cannot be assigned.")
+
+    if items.exclude(status=OrderItem.Status.SHIPPED).exists():
+        raise ValidationError(
+            "All order items must be shipped before driver assignment."
+        )
+
+    assignment, created = DeliveryAssignment.objects.get_or_create(
+        order=locked_order,
+        defaults={"status": DeliveryAssignment.Status.PENDING},
+    )
+
+    if assignment.status == DeliveryAssignment.Status.PENDING:
+        offer_next_driver(assignment=assignment)
+
+    return assignment
+
+
+@transaction.atomic
+def offer_next_driver(*, assignment, timeout_seconds=OFFER_TIMEOUT_SECONDS):
+    """
+    Offer a pending delivery to the next eligible driver.
+    Only one pending offer may exist for an assignment.
+    """
+    from .models import DeliveryAssignment, DriverOffer
+
+    if (
+        not isinstance(timeout_seconds, int)
+        or isinstance(timeout_seconds, bool)
+        or timeout_seconds <= 0
+    ):
+        raise ValidationError("Offer timeout must be a positive integer.")
+
+    locked_assignment = DeliveryAssignment.objects.select_for_update().get(
+        pk=assignment.pk
+    )
+
+    if (
+        locked_assignment.status != DeliveryAssignment.Status.PENDING
+        or locked_assignment.driver_id is not None
+    ):
+        return None
+
+    now = timezone.now()
+
+    current_offer = (
+        DriverOffer.objects.select_for_update()
+        .filter(
+            assignment=locked_assignment,
+            status=DriverOffer.Status.PENDING,
+        )
+        .first()
+    )
+
+    if current_offer:
+        if current_offer.expires_at > now:
+            return current_offer
+
+        current_offer.status = DriverOffer.Status.EXPIRED
+        current_offer.responded_at = now
+        current_offer.save(
+            update_fields=["status", "responded_at", "updated_at"]
+        )
+
+    candidates = (
+        DriverProfile.objects.select_for_update()
+        .filter(
+            is_online=True,
+            application_status=DriverProfile.ApplicationStatus.APPROVED,
+            kyc_status=DriverProfile.KYCStatus.VERIFIED,
+            user__is_active=True,
+            user__role=User.Role.DRIVER,
+        )
+        .exclude(delivery_offers__assignment=locked_assignment)
+        .exclude(
+            delivery_offers__status=DriverOffer.Status.PENDING,
+            delivery_offers__expires_at__gt=now,
+        )
+        .order_by("created_at", "pk")
+    )
+
+    for profile in candidates:
+        if not _driver_is_eligible(profile):
+            continue
+
+        attempt_number = (
+            DriverOffer.objects.filter(
+                assignment=locked_assignment
+            ).count() + 1
+        )
+
+        return DriverOffer.objects.create(
+            assignment=locked_assignment,
+            driver=profile,
+            attempt_number=attempt_number,
+            expires_at=now + timedelta(seconds=timeout_seconds),
+        )
+
+    # No eligible driver is currently available.
+    # Keep the assignment pending for later retry or admin intervention.
+    return None
+
+
+@transaction.atomic
+def respond_to_driver_offer(*, offer, driver, accept):
+    """
+    Driver accepts or rejects their own pending offer.
+    Rejection or expiry immediately attempts the next driver.
+    """
+    from .models import DeliveryAssignment, DriverOffer
+
+    if not isinstance(accept, bool):
+        raise ValidationError("Decision must be true or false.")
+
+    assignment_id = offer.assignment_id
+
+    locked_assignment = DeliveryAssignment.objects.select_for_update().get(
+        pk=assignment_id
+    )
+
+    locked_offer = DriverOffer.objects.select_for_update().get(
+        pk=offer.pk,
+        assignment=locked_assignment,
+    )
+
+    if locked_offer.driver.user_id != driver.pk:
+        raise ValidationError("This offer does not belong to this driver.")
+
+    if locked_offer.status != DriverOffer.Status.PENDING:
+        raise ValidationError("This offer is no longer pending.")
+
+    now = timezone.now()
+
+    if locked_offer.expires_at <= now:
+        locked_offer.status = DriverOffer.Status.EXPIRED
+        locked_offer.responded_at = now
+        locked_offer.save(
+            update_fields=["status", "responded_at", "updated_at"]
+        )
+
+        next_offer = offer_next_driver(assignment=locked_assignment)
+        return {
+            "accepted": False,
+            "expired": True,
+            "next_offer": next_offer,
+        }
+
+    if locked_assignment.status != DeliveryAssignment.Status.PENDING:
+        raise ValidationError("This delivery is no longer available.")
+
+    profile = DriverProfile.objects.select_for_update().get(
+        pk=locked_offer.driver_id
+    )
+
+    if accept:
+        if not _driver_is_eligible(profile):
+            raise ValidationError(
+                "Driver is no longer eligible to accept this delivery."
+            )
+
+        locked_assignment.driver = profile
+        locked_assignment.status = DeliveryAssignment.Status.ACCEPTED
+        locked_assignment.assigned_at = now
+        locked_assignment.accepted_at = now
+        locked_assignment.save(
+            update_fields=[
+                "driver",
+                "status",
+                "assigned_at",
+                "accepted_at",
+                "updated_at",
+            ]
+        )
+
+        locked_offer.status = DriverOffer.Status.ACCEPTED
+        locked_offer.responded_at = now
+        locked_offer.save(
+            update_fields=["status", "responded_at", "updated_at"]
+        )
+
+        profile.is_online = False
+        profile.save(update_fields=["is_online", "updated_at"])
+
+        return {
+            "accepted": True,
+            "expired": False,
+            "next_offer": None,
+        }
+
+    locked_offer.status = DriverOffer.Status.REJECTED
+    locked_offer.responded_at = now
+    locked_offer.save(
+        update_fields=["status", "responded_at", "updated_at"]
+    )
+
+    next_offer = offer_next_driver(assignment=locked_assignment)
+
+    return {
+        "accepted": False,
+        "expired": False,
+        "next_offer": next_offer,
+    }
+
+
+@transaction.atomic
+def expire_driver_offer(*, offer_id):
+    """
+    Expire a timed-out offer and try the next driver.
+    This function can later be called by a Celery task.
+    """
+    from .models import DeliveryAssignment, DriverOffer
+
+    assignment_id = DriverOffer.objects.values_list(
+        "assignment_id", flat=True
+    ).get(pk=offer_id)
+
+    locked_assignment = DeliveryAssignment.objects.select_for_update().get(
+        pk=assignment_id
+    )
+
+    locked_offer = DriverOffer.objects.select_for_update().get(
+        pk=offer_id,
+        assignment=locked_assignment,
+    )
+
+    if locked_offer.status != DriverOffer.Status.PENDING:
+        return None
+
+    if locked_offer.expires_at > timezone.now():
+        return locked_offer
+
+    locked_offer.status = DriverOffer.Status.EXPIRED
+    locked_offer.responded_at = timezone.now()
+    locked_offer.save(
+        update_fields=["status", "responded_at", "updated_at"]
+    )
+
+    return offer_next_driver(assignment=locked_assignment)
+
+
+@transaction.atomic
+def admin_assign_driver(*, assignment, driver_profile, reviewer):
+    """
+    Admin manually assigns an eligible driver as fallback.
+    Manual assignment does not require the driver to be online.
+    """
+    from .models import DeliveryAssignment, DriverOffer
+
+    reviewer = _require_admin(reviewer)
+
+    locked_assignment = DeliveryAssignment.objects.select_for_update().get(
+        pk=assignment.pk
+    )
+
+    if (
+        locked_assignment.status != DeliveryAssignment.Status.PENDING
+        or locked_assignment.driver_id is not None
+    ):
+        raise ValidationError("This delivery cannot be manually assigned.")
+
+    profile = DriverProfile.objects.select_for_update().get(
+        pk=driver_profile.pk
+    )
+
+    if not _driver_is_eligible(profile, require_online=False):
+        raise ValidationError("Selected driver is not eligible or is busy.")
+
+    now = timezone.now()
+
+    if DriverOffer.objects.filter(
+        driver=profile,
+        status=DriverOffer.Status.PENDING,
+        expires_at__gt=now,
+    ).exclude(assignment=locked_assignment).exists():
+        raise ValidationError(
+            "Selected driver already has another active delivery offer."
+        )
+
+    DriverOffer.objects.filter(
+        assignment=locked_assignment,
+        status=DriverOffer.Status.PENDING,
+    ).update(
+        status=DriverOffer.Status.CANCELLED,
+        responded_at=now,
+        updated_at=now,
+    )
+
+    locked_assignment.driver = profile
+    locked_assignment.status = DeliveryAssignment.Status.ACCEPTED
+    locked_assignment.assigned_at = now
+    locked_assignment.accepted_at = now
+    locked_assignment.save(
+        update_fields=[
+            "driver",
+            "status",
+            "assigned_at",
+            "accepted_at",
+            "updated_at",
+        ]
+    )
+
+    profile.is_online = False
+    profile.save(update_fields=["is_online", "updated_at"])
+
+    return locked_assignment

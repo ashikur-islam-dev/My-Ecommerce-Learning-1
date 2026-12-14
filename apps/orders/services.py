@@ -157,12 +157,16 @@ def create_order(
 
 @transaction.atomic
 def update_order_item_status(*, order_item, new_status):
-    # Lock the order item to prevent concurrent status updates.
-    order_item = (
-        OrderItem.objects
-        .select_for_update()
-        .select_related("order")
-        .get(pk=order_item.pk)
+    # Lock the parent order first. This serializes status transitions
+    # across all items belonging to the same order.
+    Order.objects.select_for_update().get(
+        pk=order_item.order_id
+    )
+
+    # Then lock the specific order item.
+    order_item = OrderItem.objects.select_for_update().get(
+        pk=order_item.pk,
+        order_id=order_item.order_id,
     )
 
     # Allowed status transitions.
@@ -252,5 +256,19 @@ def update_order_item_status(*, order_item, new_status):
             "updated_at",
         ]
     )
+
+    # Create delivery assignment only after every item is shipped.
+    if (
+        order.delivery_method == Order.DeliveryMethod.DELIVERY
+        and order.items.exists()
+        and not order.items.exclude(
+            status=OrderItem.Status.SHIPPED
+        ).exists()
+    ):
+        from apps.delivery.services import (
+            create_delivery_assignment_for_order,
+        )
+
+        create_delivery_assignment_for_order(order=order)
 
     return order_item
