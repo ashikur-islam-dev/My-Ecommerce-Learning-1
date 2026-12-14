@@ -66,6 +66,7 @@ INSTALLED_APPS = [
     "apps.orders",
     "apps.payments",
     "apps.wallet",
+    "apps.delivery.apps.DeliveryConfig",
 
 ]
 

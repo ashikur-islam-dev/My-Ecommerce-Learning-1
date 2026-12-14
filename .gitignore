@@ -23,3 +23,5 @@ htmlcov/
 db.sqlite3
 media/
 staticfiles/
+# Private driver identity documents
+/private/
