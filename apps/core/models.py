@@ -1,4 +1,5 @@
 from django.db import models
+from django.core.validators import MinValueValidator, MaxValueValidator
 
 
 class BaseModel(models.Model):
@@ -14,6 +15,10 @@ class SiteSetting(BaseModel):
         max_digits=5,
         decimal_places=2,
         default=5.00,
+        validators=[
+            MinValueValidator(0),
+            MaxValueValidator(100),
+        ],
     )
 
     payout_hold_hours = models.PositiveIntegerField(
