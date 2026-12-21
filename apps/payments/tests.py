@@ -18,6 +18,7 @@ from apps.accounts.models import Address
 from apps.cart.models import Cart, CartItem
 from apps.catalog.models import Category, Product, Variant
 from apps.orders.models import Order
+from apps.events.models import Event, Invitation
 from apps.vendors.models import VendorProfile
 
 from apps.payments.models import Payment, Refund, StockReservation
@@ -27,6 +28,7 @@ from .services import (
     consume_stock_reservation,
     validate_sslcommerz_payment,
     create_checkout_payment,
+    create_event_checkout_payment,
     create_sslcommerz_session,
     process_successful_payment,
     verify_sslcommerz_ipn_signature,
@@ -1097,6 +1099,22 @@ class PaymentSuccessProcessingTests(TestCase):
 
 
     @patch("apps.payments.services.requests.get")
+    def test_successful_payment_accepts_lowercase_gateway_currency(self, mock_get):
+        response_data = self.gateway_response.copy()
+        response_data["currency"] = "bdt"
+        mock_get.return_value.json.return_value = response_data
+
+        order = process_successful_payment(
+            payment_id=self.payment.pk,
+            val_id=self.val_id,
+        )
+
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, Payment.Status.SUCCESS)
+        self.assertEqual(self.payment.order, order)
+
+
+    @patch("apps.payments.services.requests.get")
     def test_successful_payment_with_multiple_items(self, mock_get):
         second_product = Product.objects.create(
             vendor=self.vendor,
@@ -1380,6 +1398,122 @@ class PaymentSuccessProcessingTests(TestCase):
         self.assertEqual(cart_item.quantity, 3)
         self.assertEqual(self.cart.items.count(), 1)
 
+
+
+    def create_accepted_event_invitation(self):
+        event = Event.objects.create(
+            organizer=self.user,
+            title="Payment Integration Event",
+            description="Event payment integration test",
+            selected_product=self.product,
+            event_date=timezone.localdate() + timedelta(days=10),
+            order_deadline=timezone.now() + timedelta(days=5),
+        )
+
+        invitation = Invitation.objects.create(
+            event=event,
+            email=self.user.email,
+            invited_user=self.user,
+            status=Invitation.Status.ACCEPTED,
+            accepted_at=timezone.now(),
+        )
+        return event, invitation
+
+    def test_event_checkout_creates_payment_and_reserves_stock(self):
+        event, invitation = self.create_accepted_event_invitation()
+
+        payment = create_event_checkout_payment(
+            user=self.user,
+            invitation_token=invitation.token,
+            variant_id=self.variant.pk,
+            quantity=2,
+            delivery_method=Order.DeliveryMethod.PICKUP,
+        )
+
+        self.variant.refresh_from_db()
+        self.assertEqual(payment.status, Payment.Status.PENDING)
+        self.assertEqual(payment.amount, Decimal("200.00"))
+        self.assertEqual(payment.checkout_data["type"], "event")
+        self.assertEqual(
+            payment.checkout_data["invitation_id"],
+            invitation.pk,
+        )
+        self.assertEqual(self.variant.stock, 6)
+        self.assertEqual(
+            payment.stock_reservation.status,
+            StockReservation.Status.ACTIVE,
+        )
+        self.assertEqual(self.cart.items.count(), 1)
+        self.assertIsNone(invitation.order)
+
+    @patch("apps.payments.services.requests.get")
+    def test_event_payment_success_creates_and_links_order(self, mock_get):
+        event, invitation = self.create_accepted_event_invitation()
+
+        payment = create_event_checkout_payment(
+            user=self.user,
+            invitation_token=invitation.token,
+            variant_id=self.variant.pk,
+            quantity=2,
+            delivery_method=Order.DeliveryMethod.PICKUP,
+        )
+
+        val_id = "EVENT-PAYMENT-VALIDATION-001"
+        gateway_response = {
+            "status": "VALID",
+            "tran_id": payment.transaction_id,
+            "val_id": val_id,
+            "amount": "200.00",
+            "currency": "BDT",
+            "bank_tran_id": "EVENT-BANK-TRANSACTION-001",
+            "risk_level": "0",
+        }
+        mock_get.return_value.json.return_value = gateway_response
+
+        order = process_successful_payment(
+            payment_id=payment.pk,
+            val_id=val_id,
+        )
+
+        payment.refresh_from_db()
+        invitation.refresh_from_db()
+        self.variant.refresh_from_db()
+
+        self.assertIsNotNone(order)
+        self.assertEqual(payment.status, Payment.Status.SUCCESS)
+        self.assertEqual(payment.order_id, order.pk)
+        self.assertEqual(invitation.order_id, order.pk)
+        self.assertEqual(order.user_id, self.user.pk)
+        self.assertEqual(order.items.count(), 1)
+        self.assertEqual(order.total_amount, Decimal("200.00"))
+        self.assertEqual(self.variant.stock, 6)
+        self.assertEqual(
+            payment.stock_reservation.status,
+            StockReservation.Status.CONSUMED,
+        )
+        self.assertEqual(self.cart.items.count(), 1)
+
+    def test_event_checkout_rejects_another_users_invitation(self):
+        event, invitation = self.create_accepted_event_invitation()
+
+        another_user = User.objects.create_user(
+            email="another-event-user@example.com",
+            password="TestPassword123!",
+            role="customer",
+        )
+
+        with self.assertRaises(ValidationError):
+            create_event_checkout_payment(
+                user=another_user,
+                invitation_token=invitation.token,
+                variant_id=self.variant.pk,
+                quantity=1,
+                delivery_method=Order.DeliveryMethod.PICKUP,
+            )
+
+        self.variant.refresh_from_db()
+        self.assertEqual(self.variant.stock, 8)
+        self.assertEqual(Payment.objects.count(), 1)
 
 
 

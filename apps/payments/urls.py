@@ -3,6 +3,7 @@ from django.urls import path
 
 from .views import (
     CheckoutAPIView,
+    EventCheckoutAPIView,
     SSLCommerzSuccessCallbackAPIView,
     SSLCommerzFailCallbackAPIView,
     SSLCommerzCancelCallbackAPIView,
@@ -11,6 +12,11 @@ from .views import (
 
 urlpatterns = [
     path("checkout/", CheckoutAPIView.as_view(), name="checkout"),
+    path(
+        "event-checkout/",
+        EventCheckoutAPIView.as_view(),
+        name="event-checkout",
+    ),
 
     path(
         "callback/success/",

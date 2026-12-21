@@ -104,3 +104,87 @@ class DriverApplicationReviewSerializer(serializers.Serializer):
 
 class DriverKYCReviewSerializer(serializers.Serializer):
     verify = serializers.BooleanField()
+
+
+class DriverOfferSerializer(serializers.ModelSerializer):
+    order_number = serializers.CharField(
+        source="assignment.order.order_number",
+        read_only=True,
+    )
+
+    class Meta:
+        from .models import DriverOffer
+        model = DriverOffer
+        fields = (
+            "id", "assignment_id", "order_number",
+            "attempt_number", "status", "offered_at",
+            "expires_at", "responded_at",
+        )
+        read_only_fields = fields
+
+
+class DriverOfferResponseSerializer(serializers.Serializer):
+    accept = serializers.BooleanField()
+
+
+class DriverAssignmentSerializer(serializers.ModelSerializer):
+    order_number = serializers.CharField(
+        source="order.order_number",
+        read_only=True,
+    )
+    driver_email = serializers.EmailField(
+        source="driver.user.email",
+        read_only=True,
+        allow_null=True,
+    )
+    driver_vehicle_type = serializers.CharField(
+        source="driver.vehicle_type",
+        read_only=True,
+        allow_null=True,
+    )
+
+    class Meta:
+        from .models import DeliveryAssignment
+        model = DeliveryAssignment
+        fields = (
+            "id", "order_number", "status",
+            "driver_email", "driver_vehicle_type",
+            "assigned_at", "accepted_at", "picked_up_at",
+            "on_the_way_at", "delivered_at",
+        )
+        read_only_fields = fields
+
+
+class AdminDriverAssignmentSerializer(serializers.Serializer):
+    driver_profile_id = serializers.IntegerField(min_value=1)
+
+
+class DriverAssignmentStatusSerializer(serializers.Serializer):
+    status = serializers.ChoiceField(
+        choices=("picked_up", "on_the_way")
+    )
+
+
+class DeliveryOTPVerifySerializer(serializers.Serializer):
+    otp = serializers.RegexField(
+        regex=r"^\d{6}$",
+        error_messages={
+            "invalid": "Enter a valid 6-digit delivery OTP."
+        },
+    )
+
+
+
+class DriverLocationUpdateSerializer(serializers.Serializer):
+    latitude = serializers.DecimalField(
+        max_digits=9,
+        decimal_places=6,
+        min_value=-90,
+        max_value=90,
+    )
+    longitude = serializers.DecimalField(
+        max_digits=9,
+        decimal_places=6,
+        min_value=-180,
+        max_value=180,
+    )

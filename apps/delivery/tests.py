@@ -2,6 +2,7 @@ from io import BytesIO
 from PIL import Image
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
+from rest_framework.test import APITestCase
 from rest_framework.exceptions import ValidationError
 
 from apps.accounts.models import User
@@ -715,3 +716,729 @@ class DeliveryAssignmentServiceTests(TestCase):
                 assignment=assignment,
                 timeout_seconds=0,
             )
+
+
+class DeliveryWorkflowAPITests(APITestCase):
+    def setUp(self):
+        self.admin = User.objects.create_user(
+            email="workflow-admin@example.com",
+            password="TestPass123!",
+            role=User.Role.ADMIN,
+            is_staff=True,
+        )
+        self.customer = User.objects.create_user(
+            email="workflow-customer@example.com",
+            password="TestPass123!",
+            role=User.Role.CUSTOMER,
+        )
+        self.driver_one = self.create_driver(
+            "workflow-driver-one@example.com"
+        )
+        self.driver_two = self.create_driver(
+            "workflow-driver-two@example.com"
+        )
+
+        vendor_user = User.objects.create_user(
+            email="workflow-vendor@example.com",
+            password="TestPass123!",
+            role=User.Role.VENDOR,
+        )
+        vendor = VendorProfile.objects.create(
+            user=vendor_user,
+            business_name="Workflow Test Vendor",
+            application_status="approved",
+        )
+        category = Category.objects.create(
+            name="Workflow Category",
+            slug="workflow-category",
+        )
+        product = Product.objects.create(
+            vendor=vendor,
+            category=category,
+            name="Workflow Product",
+            slug="workflow-product",
+            description="Workflow API test product",
+            price="100.00",
+            discount_percentage="0.00",
+            is_active=True,
+        )
+        variant = Variant.objects.create(
+            product=product,
+            size="M",
+            sku="WORKFLOW-M-001",
+            stock=20,
+        )
+
+        self.order = Order.objects.create(
+            user=self.customer,
+            delivery_method=Order.DeliveryMethod.DELIVERY,
+            delivery_address="Dhaka, Bangladesh",
+            subtotal="100.00",
+            discount_amount="0.00",
+            delivery_fee="50.00",
+            tip_amount="0.00",
+            total_amount="150.00",
+        )
+        OrderItem.objects.create(
+            order=self.order,
+            product=product,
+            variant=variant,
+            product_name="Workflow Product",
+            variant_size="M",
+            quantity=1,
+            unit_price="100.00",
+            discount_percentage="0.00",
+            line_total="100.00",
+            status=OrderItem.Status.SHIPPED,
+        )
+
+    def create_driver(self, email, online=True):
+        user = User.objects.create_user(
+            email=email,
+            password="TestPass123!",
+            role=User.Role.DRIVER,
+        )
+        return DriverProfile.objects.create(
+            user=user,
+            profile_photo="",
+            nid_front="",
+            nid_back="",
+            driving_license="",
+            vehicle_document="",
+            vehicle_type="Motorcycle",
+            vehicle_registration_number=f"WF-{user.pk}",
+            application_status=DriverProfile.ApplicationStatus.APPROVED,
+            kyc_status=DriverProfile.KYCStatus.VERIFIED,
+            is_online=online,
+        )
+
+    def create_assignment_with_offer(self):
+        assignment = create_delivery_assignment_for_order(
+            order=self.order
+        )
+        offer = DriverOffer.objects.get(
+            assignment=assignment,
+            driver=self.driver_one,
+        )
+        return assignment, offer
+
+    def test_driver_can_update_location_during_active_delivery(self):
+        self.prepare_on_the_way_assignment()
+        self.client.force_authenticate(user=self.driver_one.user)
+
+        response = self.client.patch(
+            "/api/delivery/location/",
+            {"latitude": "23.810300", "longitude": "90.412500"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["latitude"], "23.810300")
+        self.assertEqual(response.data["longitude"], "90.412500")
+        self.assertIsNotNone(response.data["last_location_at"])
+
+        self.driver_one.refresh_from_db()
+        self.assertEqual(str(self.driver_one.latitude), "23.810300")
+        self.assertEqual(str(self.driver_one.longitude), "90.412500")
+
+    def test_driver_without_active_delivery_cannot_update_location(self):
+        self.client.force_authenticate(user=self.driver_one.user)
+
+        response = self.client.patch(
+            "/api/delivery/location/",
+            {"latitude": "23.810300", "longitude": "90.412500"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+    def test_driver_location_rejects_out_of_range_coordinates(self):
+        self.prepare_on_the_way_assignment()
+        self.client.force_authenticate(user=self.driver_one.user)
+
+        response = self.client.patch(
+            "/api/delivery/location/",
+            {"latitude": "91.000000", "longitude": "90.000000"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+    def test_customer_can_track_own_delivery(self):
+        self.prepare_on_the_way_assignment()
+
+        self.client.force_authenticate(user=self.driver_one.user)
+        location_response = self.client.patch(
+            "/api/delivery/location/",
+            {"latitude": "23.810300", "longitude": "90.412500"},
+            format="json",
+        )
+        self.assertEqual(location_response.status_code, 200)
+
+        self.client.force_authenticate(user=self.customer)
+        response = self.client.get(
+            f"/api/delivery/customer/orders/{self.order.order_number}/tracking/"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.data["delivery_status"],
+            DeliveryAssignment.Status.ON_THE_WAY,
+        )
+        self.assertTrue(response.data["driver_assigned"])
+        self.assertEqual(
+            response.data["driver"]["latitude"],
+            "23.810300",
+        )
+        self.assertEqual(
+            response.data["driver"]["longitude"],
+            "90.412500",
+        )
+
+    def test_another_customer_cannot_track_delivery(self):
+        self.prepare_on_the_way_assignment()
+
+        another_customer = User.objects.create_user(
+            email="tracking-outsider@example.com",
+            password="TestPass123!",
+            role=User.Role.CUSTOMER,
+        )
+        self.client.force_authenticate(user=another_customer)
+
+        response = self.client.get(
+            f"/api/delivery/customer/orders/{self.order.order_number}/tracking/"
+        )
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_customer_tracking_hides_location_until_driver_reports_gps(self):
+        self.prepare_on_the_way_assignment()
+        self.client.force_authenticate(user=self.customer)
+
+        response = self.client.get(
+            f"/api/delivery/customer/orders/{self.order.order_number}/tracking/"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data["driver_assigned"])
+        self.assertIsNone(response.data["driver"])
+
+    def test_driver_can_list_only_own_offers(self):
+        assignment, offer = self.create_assignment_with_offer()
+
+        self.client.force_authenticate(user=self.driver_one.user)
+        response = self.client.get("/api/delivery/offers/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.data), 1)
+        self.assertEqual(response.data[0]["id"], offer.pk)
+
+    def test_another_driver_cannot_respond_to_offer(self):
+        assignment, offer = self.create_assignment_with_offer()
+
+        self.client.force_authenticate(user=self.driver_two.user)
+        response = self.client.post(
+            f"/api/delivery/offers/{offer.pk}/respond/",
+            {"accept": True},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 404)
+        assignment.refresh_from_db()
+        self.assertEqual(
+            assignment.status,
+            DeliveryAssignment.Status.PENDING,
+        )
+
+    def test_offer_owner_can_accept_offer(self):
+        assignment, offer = self.create_assignment_with_offer()
+
+        self.client.force_authenticate(user=self.driver_one.user)
+        response = self.client.post(
+            f"/api/delivery/offers/{offer.pk}/respond/",
+            {"accept": True},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data["accepted"])
+
+        assignment.refresh_from_db()
+        self.assertEqual(assignment.driver_id, self.driver_one.pk)
+        self.assertEqual(
+            assignment.status,
+            DeliveryAssignment.Status.ACCEPTED,
+        )
+
+    def test_customer_cannot_access_driver_offers(self):
+        self.client.force_authenticate(user=self.customer)
+        response = self.client.get("/api/delivery/offers/")
+        self.assertEqual(response.status_code, 403)
+
+    def test_driver_assignment_list_is_scoped_to_current_driver(self):
+        assignment, offer = self.create_assignment_with_offer()
+
+        self.client.force_authenticate(user=self.driver_one.user)
+        accept_response = self.client.post(
+            f"/api/delivery/offers/{offer.pk}/respond/",
+            {"accept": True},
+            format="json",
+        )
+        self.assertEqual(accept_response.status_code, 200)
+
+        response = self.client.get("/api/delivery/assignments/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.data), 1)
+        self.assertEqual(response.data[0]["id"], assignment.pk)
+
+        self.client.force_authenticate(user=self.driver_two.user)
+        response = self.client.get("/api/delivery/assignments/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.data), 0)
+
+    def test_admin_can_manually_assign_eligible_driver(self):
+        assignment = create_delivery_assignment_for_order(
+            order=self.order
+        )
+
+        self.client.force_authenticate(user=self.admin)
+        response = self.client.post(
+            f"/api/delivery/admin/assignments/{assignment.pk}/assign/",
+            {"driver_profile_id": self.driver_two.pk},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["driver_email"], self.driver_two.user.email)
+
+        assignment.refresh_from_db()
+        self.assertEqual(assignment.driver_id, self.driver_two.pk)
+        self.assertEqual(
+            assignment.status,
+            DeliveryAssignment.Status.ACCEPTED,
+        )
+
+    def test_customer_cannot_manually_assign_driver(self):
+        assignment = create_delivery_assignment_for_order(
+            order=self.order
+        )
+
+        self.client.force_authenticate(user=self.customer)
+        response = self.client.post(
+            f"/api/delivery/admin/assignments/{assignment.pk}/assign/",
+            {"driver_profile_id": self.driver_two.pk},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_admin_assignment_rejects_ineligible_driver(self):
+        assignment = create_delivery_assignment_for_order(
+            order=self.order
+        )
+        unverified_driver = self.create_driver(
+            "workflow-unverified@example.com",
+            online=False,
+        )
+        unverified_driver.kyc_status = DriverProfile.KYCStatus.PENDING
+        unverified_driver.save(update_fields=["kyc_status"])
+
+        self.client.force_authenticate(user=self.admin)
+        response = self.client.post(
+            f"/api/delivery/admin/assignments/{assignment.pk}/assign/",
+            {"driver_profile_id": unverified_driver.pk},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+
+    def prepare_on_the_way_assignment(self):
+        assignment, offer = self.create_assignment_with_offer()
+
+        self.client.force_authenticate(user=self.driver_one.user)
+
+        response = self.client.post(
+            f"/api/delivery/offers/{offer.pk}/respond/",
+            {"accept": True},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+
+        response = self.client.patch(
+            f"/api/delivery/assignments/{assignment.pk}/status/",
+            {"status": "picked_up"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+
+        response = self.client.patch(
+            f"/api/delivery/assignments/{assignment.pk}/status/",
+            {"status": "on_the_way"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+
+        return assignment
+
+    def generate_test_otp(self, assignment):
+        self.client.force_authenticate(user=self.customer)
+
+        response = self.client.post(
+            f"/api/delivery/customer/orders/{self.order.order_number}/delivery-otp/",
+            {},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.data["otp"]), 6)
+        self.assertEqual(response.data["expires_in_seconds"], 600)
+
+        return response.data["otp"]
+
+    def test_customer_can_generate_delivery_otp(self):
+        assignment = self.prepare_on_the_way_assignment()
+
+        otp = self.generate_test_otp(assignment)
+
+        assignment.refresh_from_db()
+        self.assertTrue(assignment.delivery_otp_hash)
+        self.assertNotEqual(assignment.delivery_otp_hash, otp)
+        self.assertEqual(assignment.delivery_otp_attempts, 0)
+        self.assertIsNotNone(assignment.delivery_otp_expires_at)
+
+    def test_another_customer_cannot_generate_delivery_otp(self):
+        assignment = self.prepare_on_the_way_assignment()
+
+        another_customer = User.objects.create_user(
+            email="another-workflow-customer@example.com",
+            password="TestPass123!",
+            role=User.Role.CUSTOMER,
+        )
+
+        self.client.force_authenticate(user=another_customer)
+
+        response = self.client.post(
+            f"/api/delivery/customer/orders/{self.order.order_number}/delivery-otp/",
+            {},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 404)
+
+        assignment.refresh_from_db()
+        self.assertFalse(assignment.delivery_otp_hash)
+
+    def test_driver_status_cannot_skip_delivery_steps(self):
+        assignment, offer = self.create_assignment_with_offer()
+
+        self.client.force_authenticate(user=self.driver_one.user)
+
+        accept_response = self.client.post(
+            f"/api/delivery/offers/{offer.pk}/respond/",
+            {"accept": True},
+            format="json",
+        )
+        self.assertEqual(accept_response.status_code, 200)
+
+        response = self.client.patch(
+            f"/api/delivery/assignments/{assignment.pk}/status/",
+            {"status": "on_the_way"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+        assignment.refresh_from_db()
+        self.assertEqual(
+            assignment.status,
+            DeliveryAssignment.Status.ACCEPTED,
+        )
+
+    def test_another_driver_cannot_update_assignment_status(self):
+        assignment = self.prepare_on_the_way_assignment()
+
+        self.client.force_authenticate(user=self.driver_two.user)
+
+        response = self.client.patch(
+            f"/api/delivery/assignments/{assignment.pk}/status/",
+            {"status": "picked_up"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_wrong_delivery_otp_attempts_are_persisted(self):
+        assignment = self.prepare_on_the_way_assignment()
+        self.generate_test_otp(assignment)
+
+        self.client.force_authenticate(user=self.driver_one.user)
+
+        for attempt in range(1, 6):
+            response = self.client.post(
+                f"/api/delivery/assignments/{assignment.pk}/verify-otp/",
+                {"otp": "000000"},
+                format="json",
+            )
+
+            self.assertEqual(response.status_code, 400)
+
+            assignment.refresh_from_db()
+            self.assertEqual(
+                assignment.delivery_otp_attempts,
+                attempt,
+            )
+
+        self.assertEqual(
+            assignment.status,
+            DeliveryAssignment.Status.ON_THE_WAY,
+        )
+
+    def test_correct_otp_completes_delivery_and_locks_after_five_failures(self):
+        assignment = self.prepare_on_the_way_assignment()
+        otp = self.generate_test_otp(assignment)
+
+        self.client.force_authenticate(user=self.driver_one.user)
+
+        for _ in range(5):
+            response = self.client.post(
+                f"/api/delivery/assignments/{assignment.pk}/verify-otp/",
+                {"otp": "000000"},
+                format="json",
+            )
+            self.assertEqual(response.status_code, 400)
+
+        response = self.client.post(
+            f"/api/delivery/assignments/{assignment.pk}/verify-otp/",
+            {"otp": otp},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+        assignment.refresh_from_db()
+        self.assertEqual(
+            assignment.status,
+            DeliveryAssignment.Status.ON_THE_WAY,
+        )
+        self.assertEqual(assignment.delivery_otp_attempts, 5)
+
+    def test_correct_otp_completes_order_delivery(self):
+        assignment = self.prepare_on_the_way_assignment()
+        otp = self.generate_test_otp(assignment)
+
+        self.client.force_authenticate(user=self.driver_one.user)
+
+        response = self.client.post(
+            f"/api/delivery/assignments/{assignment.pk}/verify-otp/",
+            {"otp": otp},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        assignment.refresh_from_db()
+        self.order.refresh_from_db()
+        item = OrderItem.objects.get(order=self.order)
+
+        self.assertEqual(
+            assignment.status,
+            DeliveryAssignment.Status.DELIVERED,
+        )
+        self.assertEqual(
+            item.status,
+            OrderItem.Status.DELIVERED,
+        )
+        self.assertEqual(
+            self.order.status,
+            Order.Status.DELIVERED,
+        )
+        self.assertIsNotNone(assignment.delivery_otp_verified_at)
+        self.assertEqual(assignment.delivery_otp_hash, "")
+
+
+from unittest.mock import AsyncMock, patch
+from asgiref.sync import async_to_sync
+from channels.testing import WebsocketCommunicator
+from channels.layers import InMemoryChannelLayer
+from django.test import TransactionTestCase, override_settings
+from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
+from config.asgi import application
+
+
+@override_settings(
+    CHANNEL_LAYERS={
+        "default": {
+            "BACKEND": "channels.layers.InMemoryChannelLayer",
+        }
+    }
+)
+class WebSocketLiveTrackingTests(TransactionTestCase):
+    def setUp(self):
+        self.customer = User.objects.create_user(
+            email="ws-customer@example.com",
+            password="TestPass123!",
+            role=User.Role.CUSTOMER,
+        )
+        self.driver = User.objects.create_user(
+            email="ws-driver@example.com",
+            password="TestPass123!",
+            role=User.Role.DRIVER,
+        )
+
+        self.access_token = str(AccessToken.for_user(self.customer))
+        self.driver_token = str(AccessToken.for_user(self.driver))
+        self.refresh_token = str(RefreshToken.for_user(self.customer))
+
+        import uuid
+        self.order_number = uuid.uuid4()
+        self.customer_path = (
+            f"/ws/delivery/customer/{self.order_number}/"
+        )
+        self.driver_path = "/ws/delivery/driver/"
+
+    def connect(self, path, token=None):
+        protocols = ["access", token] if token else []
+
+        communicator = WebsocketCommunicator(
+            application,
+            path,
+            subprotocols=protocols,
+        )
+        return communicator
+
+    def test_connection_without_token_is_rejected(self):
+        async def run():
+            communicator = self.connect(self.customer_path)
+            connected, code = await communicator.connect()
+            self.assertFalse(connected)
+            self.assertEqual(code, 4401)
+
+        async_to_sync(run)()
+
+    def test_refresh_token_is_rejected(self):
+        async def run():
+            communicator = self.connect(
+                self.customer_path,
+                self.refresh_token,
+            )
+            connected, code = await communicator.connect()
+            self.assertFalse(connected)
+            self.assertEqual(code, 4401)
+
+        async_to_sync(run)()
+
+    def test_customer_cannot_connect_to_driver_socket(self):
+        async def run():
+            communicator = self.connect(
+                self.driver_path,
+                self.access_token,
+            )
+
+            with patch(
+                "apps.delivery.consumers.get_driver_access",
+                new=AsyncMock(return_value=False),
+            ):
+                connected, code = await communicator.connect()
+
+            self.assertFalse(connected)
+            self.assertEqual(code, 4403)
+
+        async_to_sync(run)()
+
+    def test_authorized_customer_can_join_tracking_group(self):
+        async def run():
+            communicator = self.connect(
+                self.customer_path,
+                self.access_token,
+            )
+
+            with patch(
+                "apps.delivery.consumers.customer_can_track",
+                new=AsyncMock(return_value=True),
+            ):
+                connected, _ = await communicator.connect()
+
+                self.assertTrue(connected)
+                self.assertEqual(
+                    communicator.scope["subprotocols"],
+                    ["access", self.access_token],
+                )
+
+                await communicator.disconnect()
+
+        async_to_sync(run)()
+
+    def test_driver_location_is_broadcast_to_customer(self):
+        async def run():
+            customer_socket = self.connect(
+                self.customer_path,
+                self.access_token,
+            )
+            driver_socket = self.connect(
+                self.driver_path,
+                self.driver_token,
+            )
+
+            location = {
+                "group": (
+                    "delivery_order_"
+                    + str(self.order_number).replace("-", "")
+                ),
+                "order_number": str(self.order_number),
+                "latitude": "23.810300",
+                "longitude": "90.412500",
+                "last_location_at": "2026-12-15T20:00:00+06:00",
+                "vehicle_type": "Motorcycle",
+            }
+
+            with (
+                patch(
+                    "apps.delivery.consumers.customer_can_track",
+                    new=AsyncMock(return_value=True),
+                ),
+                patch(
+                    "apps.delivery.consumers.get_driver_access",
+                    new=AsyncMock(return_value=True),
+                ),
+                patch(
+                    "apps.delivery.consumers.save_location_and_get_orders",
+                    new=AsyncMock(return_value=[location]),
+                ),
+            ):
+                customer_connected, _ = await customer_socket.connect()
+                driver_connected, _ = await driver_socket.connect()
+
+                self.assertTrue(customer_connected)
+                self.assertTrue(driver_connected)
+
+                await driver_socket.send_json_to({
+                    "type": "location.update",
+                    "latitude": 23.8103,
+                    "longitude": 90.4125,
+                })
+
+                driver_response = await driver_socket.receive_json_from()
+                customer_response = await customer_socket.receive_json_from()
+
+                self.assertEqual(
+                    driver_response["type"],
+                    "location.updated",
+                )
+                self.assertEqual(
+                    customer_response["type"],
+                    "location.update",
+                )
+                self.assertEqual(
+                    customer_response["order_number"],
+                    str(self.order_number),
+                )
+                self.assertEqual(
+                    customer_response["latitude"],
+                    "23.810300",
+                )
+
+                await driver_socket.disconnect()
+                await customer_socket.disconnect()
+
+        async_to_sync(run)()

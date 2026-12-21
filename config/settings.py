@@ -1,3 +1,4 @@
+import sys
 
 from pathlib import Path
 import environ
@@ -6,8 +7,38 @@ import environ
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+TESTING = "test" in sys.argv
+
 env = environ.Env()
 environ.Env.read_env(BASE_DIR / ".env")
+
+# Supabase S3 Storage
+SUPABASE_URL = env("SUPABASE_URL", default="")
+SUPABASE_S3_ENDPOINT_URL = env(
+    "SUPABASE_S3_ENDPOINT_URL",
+    default="",
+)
+SUPABASE_S3_REGION = env(
+    "SUPABASE_S3_REGION",
+    default="",
+)
+SUPABASE_S3_ACCESS_KEY_ID = env(
+    "SUPABASE_S3_ACCESS_KEY_ID",
+    default="",
+)
+SUPABASE_S3_SECRET_ACCESS_KEY = env(
+    "SUPABASE_S3_SECRET_ACCESS_KEY",
+    default="",
+)
+SUPABASE_PUBLIC_BUCKET = env(
+    "SUPABASE_PUBLIC_BUCKET",
+    default="",
+)
+SUPABASE_PRIVATE_BUCKET = env(
+    "SUPABASE_PRIVATE_BUCKET",
+    default="",
+)
+
 
 
 
@@ -45,6 +76,7 @@ SSLCOMMERZ_CALLBACK_BASE_URL = env(
 # Application definition
 
 INSTALLED_APPS = [
+    'daphne',
     'django.contrib.admin',
     'django.contrib.auth',
     'django.contrib.contenttypes',
@@ -54,6 +86,8 @@ INSTALLED_APPS = [
 
     # Third-party apps
     "rest_framework",
+    "drf_spectacular",
+    "channels",
 
 
     # local apps
@@ -67,11 +101,17 @@ INSTALLED_APPS = [
     "apps.payments",
     "apps.wallet",
     "apps.delivery.apps.DeliveryConfig",
+    "apps.custom_design.apps.CustomDesignConfig",
+    "apps.events.apps.EventsConfig",
+    "apps.support.apps.SupportConfig",
+    "apps.assistant.apps.AssistantConfig",
+    "apps.growth.apps.GrowthConfig"
 
 ]
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    "whitenoise.middleware.WhiteNoiseMiddleware",
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
@@ -152,17 +192,37 @@ USE_TZ = True
 # Static files (CSS, JavaScript, Images)
 # https://docs.djangoproject.com/en/6.1/howto/static-files/
 
-STATIC_URL = 'static/'
+STATIC_URL = "/static/"
+STATIC_ROOT = BASE_DIR / "staticfiles"
+
+STORAGES = {
+    "default": {
+        "BACKEND": "django.core.files.storage.FileSystemStorage",
+    },
+    "staticfiles": {
+        "BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage",
+    },
+}
+
 
 
 # Email
 # https://docs.djangoproject.com/en/6.1/topics/email/#topic-email-configuration
 
-MAILERS = {
-    'default': {
-        'BACKEND': 'django.core.mail.backends.console.EmailBackend',
-    },
-}
+EMAIL_BACKEND = env(
+    "EMAIL_BACKEND",
+    default="django.core.mail.backends.console.EmailBackend",
+)
+
+DEFAULT_FROM_EMAIL = env(
+    "DEFAULT_FROM_EMAIL",
+    default="no-reply@rongora.local",
+)
+
+RONGORA_API_BASE_URL = env(
+    "RONGORA_API_BASE_URL",
+    default="http://localhost:8000",
+).rstrip("/")
 
 
 
@@ -170,9 +230,147 @@ AUTH_USER_MODEL = "accounts.User"
 
 
 
+ASGI_APPLICATION = "config.asgi.application"
+
+
+# Celery configuration
+CELERY_BROKER_URL = env(
+    "CELERY_BROKER_URL",
+    default=env("REDIS_URL", default="redis://127.0.0.1:6379/0"),
+)
+CELERY_RESULT_BACKEND = env(
+    "CELERY_RESULT_BACKEND",
+    default=env("REDIS_URL", default="redis://127.0.0.1:6379/0"),
+)
+CELERY_ACCEPT_CONTENT = ["json"]
+CELERY_TASK_SERIALIZER = "json"
+CELERY_RESULT_SERIALIZER = "json"
+CELERY_TIMEZONE = TIME_ZONE
+CELERY_ENABLE_UTC = True
+CELERY_TASK_TRACK_STARTED = True
+CELERY_TASK_TIME_LIMIT = 300
+CELERY_TASK_SOFT_TIME_LIMIT = 240
+CELERY_BEAT_SCHEDULE = {
+    "process-referral-rewards-daily": {
+        "task": "apps.growth.tasks.process_referral_rewards_task",
+        "schedule": 86400.0,
+    },
+}
+
+CHANNEL_LAYERS = {
+    "default": {
+        "BACKEND": "channels_redis.core.RedisChannelLayer",
+        "CONFIG": {
+            "hosts": [env("REDIS_URL", default="redis://127.0.0.1:6379/0")],
+        },
+    },
+}
+
 REST_FRAMEWORK = {
+    "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
+    "DEFAULT_AUTHENTICATION_CLASSES": [
+        "rest_framework_simplejwt.authentication.JWTAuthentication",
+    ],
     "DEFAULT_PERMISSION_CLASSES": [
         "rest_framework.permissions.IsAuthenticated",
     ],
 }
 
+
+
+from datetime import timedelta
+
+SIMPLE_JWT = {
+    "ACCESS_TOKEN_LIFETIME": timedelta(minutes=30),
+    "REFRESH_TOKEN_LIFETIME": timedelta(days=7),
+    "AUTH_HEADER_TYPES": ("Bearer",),
+    "UPDATE_LAST_LOGIN": True,
+}
+
+
+SPECTACULAR_SETTINGS = {
+    "TITLE": "RONGORA API",
+    "DESCRIPTION": "REST API documentation for RONGORA.",
+    "VERSION": "1.0.0",
+    "SERVE_INCLUDE_SCHEMA": False,
+    "COMPONENT_SPLIT_REQUEST": True,
+    "ENUM_NAME_OVERRIDES": {
+        "DriverApplicationStatus": [
+            ("pending", "Pending"),
+            ("approved", "Approved"),
+            ("rejected", "Rejected"),
+        ],
+        "DriverKYCStatus": [
+            ("pending", "Pending"),
+            ("verified", "Verified"),
+            ("rejected", "Rejected"),
+        ],
+        "DeliveryAssignmentStatus": [
+            ("pending", "Finding Driver"),
+            ("accepted", "Accepted"),
+            ("picked_up", "Picked Up"),
+            ("on_the_way", "On The Way"),
+            ("delivered", "Delivered"),
+            ("cancelled", "Cancelled"),
+        ],
+        "DriverOfferStatus": [
+            ("pending", "Pending"),
+            ("accepted", "Accepted"),
+            ("rejected", "Rejected"),
+            ("expired", "Expired"),
+            ("cancelled", "Cancelled"),
+        ],
+        "PaymentStatus": [
+            ("pending", "Pending"),
+            ("success", "Success"),
+            ("failed", "Failed"),
+            ("cancelled", "Cancelled"),
+            ("review_required", "Review Required"),
+        ],
+        "RefundStatus": [
+            ("pending", "Pending"),
+            ("approved", "Approved"),
+            ("rejected", "Rejected"),
+            ("processing", "Processing"),
+            ("completed", "Completed"),
+            ("failed", "Failed"),
+        ],
+        "StockReservationStatus": [
+            ("active", "Active"),
+            ("released", "Released"),
+            ("consumed", "Consumed"),
+        ],
+        "WithdrawalStatus": [
+            ("pending", "Pending"),
+            ("approved", "Approved"),
+            ("rejected", "Rejected"),
+            ("paid", "Paid"),
+        ],
+        "OrderStatus": [
+            ("pending", "Pending"),
+            ("confirmed", "Confirmed"),
+            ("processing", "Processing"),
+            ("shipped", "Shipped"),
+            ("delivered", "Delivered"),
+            ("cancelled", "Cancelled"),
+        ],
+        "CustomDesignProductionStatus": [
+            ("in_progress", "In Progress"),
+            ("ready_for_delivery", "Ready for Delivery"),
+            ("ready_for_pickup", "Ready for Pickup"),
+        ],
+        "CustomRequestStatus": [
+            ("submitted", "Submitted"),
+            ("quoted", "Quoted"),
+            ("quote_accepted", "Quote Accepted"),
+            ("payment_pending", "Payment Pending"),
+            ("paid", "Paid"),
+            ("in_progress", "In Progress"),
+            ("ready_for_delivery", "Ready for Delivery"),
+            ("ready_for_pickup", "Ready for Pickup"),
+            ("completed", "Completed"),
+            ("rejected", "Rejected"),
+            ("cancelled", "Cancelled"),
+        ],
+    },
+}

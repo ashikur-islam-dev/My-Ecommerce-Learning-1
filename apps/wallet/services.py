@@ -479,6 +479,7 @@ def reverse_vendor_earning(*, return_request):
 
     breakdown = get_item_financial_breakdown(order_item)
 
+
     expected_sale = breakdown["vendor_earning"]
     expected_commission = breakdown["commission"]
 

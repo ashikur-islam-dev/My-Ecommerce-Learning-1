@@ -45,3 +45,9 @@ class CheckoutSerializer(serializers.Serializer):
             })
 
         return attrs
+
+
+class EventCheckoutSerializer(CheckoutSerializer):
+    invitation_token = serializers.UUIDField()
+    variant_id = serializers.IntegerField(min_value=1)
+    quantity = serializers.IntegerField(min_value=1, max_value=99)

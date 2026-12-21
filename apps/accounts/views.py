@@ -32,3 +32,9 @@ class AddressDetailAPIView(generics.RetrieveUpdateDestroyAPIView):
         return Address.objects.filter(user=self.request.user)
 
 
+class RegistrationAPIView(generics.CreateAPIView):
+    from .registration_serializers import RegistrationSerializer
+
+    serializer_class = RegistrationSerializer
+    permission_classes = []
+    authentication_classes = []

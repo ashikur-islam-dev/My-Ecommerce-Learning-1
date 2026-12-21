@@ -120,7 +120,8 @@ class CatalogAPITests(APITestCase):
             reverse("vendor-product-list-create")
         )
 
-        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        # JWTAuthentication returns 401 when no credentials are provided.
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
 
     def test_vendor_cannot_access_another_vendors_product(self):
         another_user = User.objects.create_user(

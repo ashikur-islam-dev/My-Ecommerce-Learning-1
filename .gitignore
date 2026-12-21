@@ -25,3 +25,14 @@ media/
 staticfiles/
 # Private driver identity documents
 /private/
+celerybeat-schedule*
+
+# Environment files
+.env.*
+!.env.example
+
+# Backup files
+*.backup
+*.backup-*
+*.bak
+*.pre_*

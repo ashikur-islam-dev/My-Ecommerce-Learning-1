@@ -54,7 +54,7 @@ class OrderAPITests(APITestCase):
 
         self.assertEqual(
             response.status_code,
-            status.HTTP_403_FORBIDDEN,
+            status.HTTP_401_UNAUTHORIZED,
         )
 
     def test_customer_can_list_own_orders(self):
@@ -268,7 +268,7 @@ class OrderServiceTests(APITestCase):
     def test_delivered_status_records_delivery_timestamp(self):
         order = create_order(
             user=self.customer,
-            delivery_method="delivery",
+            delivery_method="pickup",
             delivery_address="Dhaka, Bangladesh",
             payment_verified=True,
         )
@@ -297,7 +297,7 @@ class OrderServiceTests(APITestCase):
     def test_customer_can_request_return_within_seven_days(self):
         order = create_order(
             user=self.customer,
-            delivery_method="delivery",
+            delivery_method="pickup",
             delivery_address="Dhaka, Bangladesh",
             payment_verified=True,
         )
@@ -333,7 +333,7 @@ class OrderServiceTests(APITestCase):
     def test_customer_cannot_request_return_after_seven_days(self):
         order = create_order(
             user=self.customer,
-            delivery_method="delivery",
+            delivery_method="pickup",
             delivery_address="Dhaka, Bangladesh",
             payment_verified=True,
         )
@@ -391,7 +391,7 @@ class OrderServiceTests(APITestCase):
     def test_duplicate_return_request_is_rejected(self):
         order = create_order(
             user=self.customer,
-            delivery_method="delivery",
+            delivery_method="pickup",
             delivery_address="Dhaka, Bangladesh",
             payment_verified=True,
         )
@@ -581,7 +581,7 @@ class OrderServiceTests(APITestCase):
     def test_customer_cannot_return_another_customers_order_item(self):
         order = create_order(
             user=self.customer,
-            delivery_method="delivery",
+            delivery_method="pickup",
             delivery_address="Dhaka, Bangladesh",
             payment_verified=True,
         )

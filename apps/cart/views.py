@@ -1,5 +1,5 @@
 from django.shortcuts import get_object_or_404
-from rest_framework import generics, status
+from rest_framework import generics, serializers, status
 from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -15,6 +15,10 @@ from .serializers import (
     CouponSerializer,
 )
 from .services import calculate_cart_total
+
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import extend_schema, inline_serializer
+
 
 
 class CartAPIView(generics.RetrieveAPIView):
@@ -157,6 +161,14 @@ class WishlistDetailAPIView(generics.DestroyAPIView):
 class CouponValidationAPIView(APIView):
     permission_classes = [IsAuthenticated]
 
+    @extend_schema(
+        operation_id="cart_validate_coupon",
+        request=inline_serializer(
+            name="CouponValidationRequest",
+            fields={"code": serializers.CharField()},
+        ),
+        responses={200: OpenApiTypes.OBJECT, 400: OpenApiTypes.OBJECT},
+    )
     def post(self, request):
         coupon_code = request.data.get("code")
 

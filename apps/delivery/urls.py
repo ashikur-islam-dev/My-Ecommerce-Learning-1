@@ -8,9 +8,59 @@ from .views import (
     DriverAvailabilityAPIView,
     DriverDocumentDownloadAPIView,
     DriverMeAPIView,
+    DriverOfferListAPIView,
+    DriverOfferRespondAPIView,
+    DriverAssignmentListAPIView,
+    AdminManualDriverAssignmentAPIView,
+    DriverAssignmentStatusAPIView,
+    CustomerDeliveryOTPAPIView,
+    DriverDeliveryOTPVerifyAPIView,
+    DriverLocationUpdateAPIView,
+    CustomerDeliveryTrackingAPIView,
 )
 
 urlpatterns = [
+    path(
+        "location/",
+        DriverLocationUpdateAPIView.as_view(),
+        name="driver-location-update",
+    ),
+    path(
+        "customer/orders/<uuid:order_number>/tracking/",
+        CustomerDeliveryTrackingAPIView.as_view(),
+        name="customer-delivery-tracking",
+    ),
+    path(
+        "customer/orders/<uuid:order_number>/delivery-otp/",
+        CustomerDeliveryOTPAPIView.as_view(),
+        name="customer-delivery-otp",
+    ),
+    path(
+        "assignments/<int:pk>/verify-otp/",
+        DriverDeliveryOTPVerifyAPIView.as_view(),
+        name="driver-delivery-otp-verify",
+    ),
+    path(
+        "assignments/<int:pk>/status/",
+        DriverAssignmentStatusAPIView.as_view(),
+        name="driver-assignment-status",
+    ),
+    path("offers/", DriverOfferListAPIView.as_view(), name="driver-offers"),
+    path(
+        "offers/<int:pk>/respond/",
+        DriverOfferRespondAPIView.as_view(),
+        name="driver-offer-respond",
+    ),
+    path(
+        "assignments/",
+        DriverAssignmentListAPIView.as_view(),
+        name="driver-assignments",
+    ),
+    path(
+        "admin/assignments/<int:pk>/assign/",
+        AdminManualDriverAssignmentAPIView.as_view(),
+        name="admin-manual-driver-assignment",
+    ),
     path(
         "applications/",
         DriverApplicationCreateAPIView.as_view(),

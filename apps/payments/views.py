@@ -6,7 +6,9 @@ from django.conf import settings
 from django.db import transaction
 from django.shortcuts import get_object_or_404
 
-from rest_framework import status
+from rest_framework import serializers, status
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import extend_schema, inline_serializer
 from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.response import Response
@@ -15,9 +17,10 @@ from rest_framework.views import APIView
 from apps.accounts.models import Address
 
 from .models import Payment
-from .serializers import CheckoutSerializer
+from .serializers import CheckoutSerializer, EventCheckoutSerializer
 from .services import (
     create_checkout_payment,
+    create_event_checkout_payment,
     create_sslcommerz_session,
     release_stock_reservation,
     process_successful_payment,
@@ -28,7 +31,19 @@ from .services import (
 
 class CheckoutAPIView(APIView):
     permission_classes = [IsAuthenticated]
+    serializer_class = CheckoutSerializer
 
+    def create_payment(self, *, user, data, delivery_address):
+        return create_checkout_payment(
+            user=user,
+            delivery_method=data["delivery_method"],
+            delivery_address=delivery_address,
+            delivery_fee="0.00",
+            tip_amount=data["tip_amount"],
+            coupon_code=data.get("coupon_code", ""),
+        )
+
+    @extend_schema(operation_id="payments_checkout", request=CheckoutSerializer, responses={201: inline_serializer(name="CheckoutSuccessResponse", fields={"payment_id": serializers.IntegerField(), "transaction_id": serializers.CharField(), "amount": serializers.CharField(), "currency": serializers.CharField(), "status": serializers.CharField(), "gateway_url": serializers.URLField()}), 200: inline_serializer(name="CheckoutReusedResponse", fields={"payment_id": serializers.IntegerField(), "transaction_id": serializers.CharField(), "amount": serializers.CharField(), "currency": serializers.CharField(), "status": serializers.CharField(), "gateway_url": serializers.URLField()}), 502: inline_serializer(name="CheckoutGatewayErrorResponse", fields={"detail": serializers.CharField(), "payment_id": serializers.IntegerField(), "transaction_id": serializers.CharField(), "status": serializers.CharField()})})
     def post(self, request):
         if request.user.role != "customer":
             return Response(
@@ -36,7 +51,7 @@ class CheckoutAPIView(APIView):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
-        serializer = CheckoutSerializer(data=request.data)
+        serializer = self.serializer_class(data=request.data)
         serializer.is_valid(raise_exception=True)
 
         data = serializer.validated_data
@@ -129,13 +144,10 @@ class CheckoutAPIView(APIView):
             )
 
         # Create payment and reserve stock.
-        payment = create_checkout_payment(
+        payment = self.create_payment(
             user=request.user,
-            delivery_method=data["delivery_method"],
+            data=data,
             delivery_address=delivery_address,
-            delivery_fee="0.00",
-            tip_amount=data["tip_amount"],
-            coupon_code=data.get("coupon_code", ""),
         )
 
         # SSLCommerz amount limits.
@@ -258,6 +270,24 @@ class CheckoutAPIView(APIView):
 
 
 
+
+class EventCheckoutAPIView(CheckoutAPIView):
+    serializer_class = EventCheckoutSerializer
+
+    def create_payment(self, *, user, data, delivery_address):
+        return create_event_checkout_payment(
+            user=user,
+            invitation_token=data["invitation_token"],
+            variant_id=data["variant_id"],
+            quantity=data["quantity"],
+            delivery_method=data["delivery_method"],
+            delivery_address=delivery_address,
+            tip_amount=data["tip_amount"],
+        )
+
+
+
+
 class SSLCommerzCallbackBaseAPIView(APIView):
     authentication_classes = []
     permission_classes = [AllowAny]
@@ -316,6 +346,7 @@ class SSLCommerzCallbackBaseAPIView(APIView):
 
 
 class SSLCommerzSuccessCallbackAPIView(SSLCommerzCallbackBaseAPIView):
+    @extend_schema(operation_id="payments_sslcommerz_success_callback", request=inline_serializer(name="SSLCommerzSuccessCallbackRequest", fields={"tran_id": serializers.CharField(), "val_id": serializers.CharField(required=False), "value_a": serializers.CharField(required=False)}), responses={200: inline_serializer(name="SSLCommerzCallbackResponse", fields={"payment_id": serializers.IntegerField(), "transaction_id": serializers.CharField(), "status": serializers.CharField(), "order_id": serializers.IntegerField(allow_null=True)})}, auth=[])
     def post(self, request):
         payload = self.get_payload(request)
         payment = self.get_payment(payload)
@@ -345,6 +376,7 @@ class SSLCommerzSuccessCallbackAPIView(SSLCommerzCallbackBaseAPIView):
 
 
 class SSLCommerzFailCallbackAPIView(SSLCommerzCallbackBaseAPIView):
+    @extend_schema(operation_id="payments_sslcommerz_fail_callback", request=inline_serializer(name="SSLCommerzFailCallbackRequest", fields={"tran_id": serializers.CharField()}), responses={200: inline_serializer(name="SSLCommerzFailCallbackResponse", fields={"payment_id": serializers.IntegerField(), "transaction_id": serializers.CharField(), "status": serializers.CharField(), "order_id": serializers.IntegerField(allow_null=True)})}, auth=[])
     def post(self, request):
         payload = self.get_payload(request)
         payment = self.get_payment(payload)
@@ -358,6 +390,7 @@ class SSLCommerzFailCallbackAPIView(SSLCommerzCallbackBaseAPIView):
 
 
 class SSLCommerzCancelCallbackAPIView(SSLCommerzCallbackBaseAPIView):
+    @extend_schema(operation_id="payments_sslcommerz_cancel_callback", request=inline_serializer(name="SSLCommerzCancelCallbackRequest", fields={"tran_id": serializers.CharField()}), responses={200: inline_serializer(name="SSLCommerzCancelCallbackResponse", fields={"payment_id": serializers.IntegerField(), "transaction_id": serializers.CharField(), "status": serializers.CharField(), "order_id": serializers.IntegerField(allow_null=True)})}, auth=[])
     def post(self, request):
         payload = self.get_payload(request)
         payment = self.get_payment(payload)
@@ -371,6 +404,7 @@ class SSLCommerzCancelCallbackAPIView(SSLCommerzCallbackBaseAPIView):
 
 
 class SSLCommerzIPNAPIView(SSLCommerzCallbackBaseAPIView):
+    @extend_schema(operation_id="payments_sslcommerz_ipn", request=inline_serializer(name="SSLCommerzIPNRequest", fields={"tran_id": serializers.CharField(), "val_id": serializers.CharField(required=False), "value_a": serializers.CharField(required=False), "status": serializers.CharField()}), responses={200: inline_serializer(name="SSLCommerzIPNResponse", fields={"payment_id": serializers.IntegerField(), "transaction_id": serializers.CharField(), "status": serializers.CharField(), "order_id": serializers.IntegerField(allow_null=True)}), 400: inline_serializer(name="SSLCommerzIPNErrorResponse", fields={"detail": serializers.CharField()})}, auth=[])
     def post(self, request):
         payload = self.get_payload(request)
 

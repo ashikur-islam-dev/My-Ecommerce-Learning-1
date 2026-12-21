@@ -159,7 +159,7 @@ def create_order(
 def update_order_item_status(*, order_item, new_status):
     # Lock the parent order first. This serializes status transitions
     # across all items belonging to the same order.
-    Order.objects.select_for_update().get(
+    locked_order = Order.objects.select_for_update().get(
         pk=order_item.order_id
     )
 
@@ -168,6 +168,17 @@ def update_order_item_status(*, order_item, new_status):
         pk=order_item.pk,
         order_id=order_item.order_id,
     )
+
+    # Delivery orders can only be completed through the verified
+    # driver delivery flow, never through the vendor status endpoint.
+    if (
+        new_status == OrderItem.Status.DELIVERED
+        and locked_order.delivery_method == Order.DeliveryMethod.DELIVERY
+    ):
+        raise ValidationError(
+            "Delivery orders can only be marked delivered after "
+            "driver delivery OTP verification."
+        )
 
     # Allowed status transitions.
     allowed_transitions = {

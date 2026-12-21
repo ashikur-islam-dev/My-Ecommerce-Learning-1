@@ -3,6 +3,7 @@ from django.db import models
 
 from apps.core.models import BaseModel
 from apps.vendors.models import VendorProfile
+from config.storage_backends import PublicMediaStorage
 
 
 class Category(BaseModel):
@@ -79,7 +80,7 @@ class ProductImage(BaseModel):
         on_delete=models.CASCADE,
         related_name="images",
     )
-    image = models.ImageField(upload_to="products/")
+    image = models.ImageField(upload_to="products/", storage=PublicMediaStorage())
     alt_text = models.CharField(max_length=200, blank=True)
 
     def __str__(self):

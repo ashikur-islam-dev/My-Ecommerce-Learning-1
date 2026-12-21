@@ -122,7 +122,7 @@ class DeliveryAPITests(APITestCase):
             {},
             format="multipart",
         )
-        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
 
     def test_vendor_cannot_apply(self):
         self.client.force_authenticate(user=self.vendor)

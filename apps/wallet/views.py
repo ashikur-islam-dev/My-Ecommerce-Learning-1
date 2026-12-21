@@ -1,6 +1,7 @@
 from django.shortcuts import get_object_or_404
 
-from rest_framework import generics, status
+from rest_framework import generics, serializers, status
+from drf_spectacular.utils import extend_schema
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -29,6 +30,7 @@ from .services import (
 class VendorWalletAPIView(APIView):
     permission_classes = [IsAuthenticated, IsVendor]
 
+    @extend_schema(operation_id="wallet_vendor_balance", responses={200: WalletBalanceSerializer})
     def get(self, request):
         vendor = get_object_or_404(
             VendorProfile,
@@ -61,6 +63,7 @@ class VendorLedgerListAPIView(generics.ListAPIView):
 class VendorWithdrawalListCreateAPIView(APIView):
     permission_classes = [IsAuthenticated, IsVendor]
 
+    @extend_schema(operation_id="wallet_vendor_withdrawal_list", responses={200: WithdrawalSerializer(many=True)})
     def get(self, request):
         withdrawals = Withdrawal.objects.filter(
             vendor__user=request.user,
@@ -76,6 +79,7 @@ class VendorWithdrawalListCreateAPIView(APIView):
 
         return Response(serializer.data)
 
+    @extend_schema(operation_id="wallet_vendor_withdrawal_create", request=WithdrawalCreateSerializer, responses={201: WithdrawalSerializer})
     def post(self, request):
         serializer = WithdrawalCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -145,6 +149,7 @@ class StaffWithdrawalListAPIView(generics.ListAPIView):
 class StaffWithdrawalReviewAPIView(APIView):
     permission_classes = [IsAuthenticated, IsStaff]
 
+    @extend_schema(operation_id="wallet_admin_withdrawal_review", request=WithdrawalReviewSerializer, responses={200: WithdrawalSerializer})
     def post(self, request, pk):
         serializer = WithdrawalReviewSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -173,6 +178,7 @@ class StaffWithdrawalReviewAPIView(APIView):
 class StaffWithdrawalPayAPIView(APIView):
     permission_classes = [IsAuthenticated, IsStaff]
 
+    @extend_schema(operation_id="wallet_admin_withdrawal_pay", request=WithdrawalPaySerializer, responses={200: WithdrawalSerializer})
     def post(self, request, pk):
         serializer = WithdrawalPaySerializer(data=request.data)
         serializer.is_valid(raise_exception=True)

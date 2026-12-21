@@ -1,4 +1,5 @@
-from rest_framework import generics
+from rest_framework import generics, serializers
+from drf_spectacular.utils import extend_schema, inline_serializer
 from rest_framework.permissions import IsAuthenticated
 
 from .models import Notification
@@ -42,6 +43,7 @@ class NotificationMarkReadAPIView(generics.UpdateAPIView):
 class NotificationMarkAllReadAPIView(generics.GenericAPIView):
     permission_classes = [IsAuthenticated]
 
+    @extend_schema(operation_id="notifications_mark_all_read", request=None, responses={200: inline_serializer(name="NotificationMarkAllReadResponse", fields={"detail": serializers.CharField()})})
     def post(self, request):
         Notification.objects.filter(
             user=request.user,

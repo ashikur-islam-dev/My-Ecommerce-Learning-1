@@ -224,6 +224,180 @@ def release_expired_reservations():
 
 
 @transaction.atomic
+def create_event_checkout_payment(
+    *,
+    user,
+    invitation_token,
+    variant_id,
+    quantity,
+    delivery_method,
+    delivery_address="",
+    tip_amount="0.00",
+):
+    """
+    Create an event invitation payment without modifying the user's cart.
+    Reserve the selected event product variant immediately.
+    """
+    from apps.events.models import Invitation
+
+    if delivery_method not in Order.DeliveryMethod.values:
+        raise ValidationError("Invalid delivery method.")
+
+    if (
+        delivery_method == Order.DeliveryMethod.DELIVERY
+        and not delivery_address.strip()
+    ):
+        raise ValidationError("Delivery address is required.")
+
+    try:
+        tip_amount = Decimal(str(tip_amount))
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValidationError("Invalid tip amount.")
+
+    if not tip_amount.is_finite() or tip_amount < 0:
+        raise ValidationError("Invalid tip amount.")
+
+    try:
+        invitation = (
+            Invitation.objects
+            .select_for_update()
+            .select_related("event", "event__selected_product")
+            .get(token=invitation_token)
+        )
+    except Invitation.DoesNotExist:
+        raise ValidationError("Invitation not found.")
+
+    event = invitation.event
+    now = timezone.now()
+
+    if (
+        invitation.email.lower() != user.email.strip().lower()
+        or invitation.invited_user_id != user.pk
+    ):
+        raise ValidationError(
+            "This invitation does not belong to your account."
+        )
+
+    if invitation.status != Invitation.Status.ACCEPTED:
+        raise ValidationError("You must accept the invitation first.")
+
+    if not event.is_active or event.order_deadline <= now:
+        raise ValidationError("This event is no longer accepting orders.")
+
+    if invitation.order_id:
+        raise ValidationError("An order already exists for this invitation.")
+
+    # Prevent another active checkout for this invitation.
+    existing_payment = Payment.objects.filter(
+        user=user,
+        status=Payment.Status.PENDING,
+        checkout_data__type="event",
+        checkout_data__invitation_id=invitation.pk,
+        expires_at__gt=now,
+    ).first()
+
+    if existing_payment:
+        raise ValidationError(
+            "A payment for this invitation is already pending."
+        )
+
+    try:
+        variant = (
+            Variant.objects
+            .select_for_update()
+            .select_related("product")
+            .get(pk=variant_id)
+        )
+    except Variant.DoesNotExist:
+        raise ValidationError("Selected variant does not exist.")
+
+    product = variant.product
+
+    if product.pk != event.selected_product_id:
+        raise ValidationError(
+            "Selected variant does not belong to the event product."
+        )
+
+    if not product.is_active:
+        raise ValidationError("The event product is unavailable.")
+
+    if quantity < 1 or quantity > 99:
+        raise ValidationError("Invalid quantity.")
+
+    if variant.stock < quantity:
+        raise ValidationError("Insufficient stock.")
+
+    unit_price = (
+        product.price
+        * (Decimal("100.00") - product.discount_percentage)
+        / Decimal("100.00")
+    ).quantize(Decimal("0.01"))
+
+    subtotal = (unit_price * quantity).quantize(Decimal("0.01"))
+    total_amount = (subtotal + tip_amount).quantize(Decimal("0.01"))
+
+    if total_amount <= 0:
+        raise ValidationError("Payment amount must be greater than zero.")
+
+    checkout_data = {
+        "type": "event",
+        "event_id": event.pk,
+        "invitation_id": invitation.pk,
+        "delivery_method": delivery_method,
+        "delivery_address": delivery_address,
+        "coupon_code": "",
+        "subtotal": str(subtotal),
+        "discount_amount": "0.00",
+        "delivery_fee": "0.00",
+        "tip_amount": str(tip_amount),
+        "total_amount": str(total_amount),
+        "items": [{
+            "product_id": product.pk,
+            "variant_id": variant.pk,
+            "product_name": product.name,
+            "variant_size": variant.size,
+            "quantity": quantity,
+            "unit_price": str(unit_price),
+            "discount_percentage": str(product.discount_percentage),
+            "line_total": str(subtotal),
+        }],
+    }
+
+    payment = Payment.objects.create(
+        user=user,
+        transaction_id=f"RONGORA-{uuid.uuid4().hex[:22].upper()}",
+        amount=total_amount,
+        currency="BDT",
+        checkout_data=checkout_data,
+    )
+
+    expires_at = now + RESERVATION_DURATION
+
+    reservation = StockReservation.objects.create(
+        payment=payment,
+        expires_at=expires_at,
+    )
+
+    updated = Variant.objects.filter(
+        pk=variant.pk,
+        stock__gte=quantity,
+    ).update(stock=F("stock") - quantity)
+
+    if updated != 1:
+        raise ValidationError("Insufficient stock.")
+
+    StockReservationItem.objects.create(
+        reservation=reservation,
+        variant=variant,
+        quantity=quantity,
+    )
+
+    payment.expires_at = expires_at
+    payment.save(update_fields=["expires_at", "updated_at"])
+
+    return payment
+
+
 def create_checkout_payment(
     *,
     user,
@@ -781,6 +955,113 @@ def mark_payment_for_review(*, payment, gateway_data, val_id, reason):
 
 
 
+
+@transaction.atomic
+def create_custom_design_payment(*, custom_request_id, customer):
+    """
+    Create or reuse a pending payment for an accepted custom-design quote.
+    Custom-design payments do not reserve product stock.
+    """
+    from apps.custom_design.models import CustomRequest
+
+    custom_request = (
+        CustomRequest.objects
+        .select_for_update()
+        .filter(pk=custom_request_id, customer=customer)
+        .first()
+    )
+
+    if custom_request is None:
+        raise ValidationError("Custom design request not found.")
+
+    if custom_request.status == CustomRequest.Status.PAYMENT_PENDING:
+        existing = (
+            Payment.objects.filter(pk=custom_request.payment_id).first()
+            if custom_request.payment_id
+            else None
+        )
+        if (
+            existing is not None
+            and existing.status == Payment.Status.PENDING
+            and existing.expires_at
+            and existing.expires_at > timezone.now()
+        ):
+            return existing
+
+        raise ValidationError(
+            "An earlier payment attempt requires reconciliation."
+        )
+
+    if custom_request.status != CustomRequest.Status.QUOTE_ACCEPTED:
+        raise ValidationError(
+            "Accept the vendor quote before starting payment."
+        )
+
+    if custom_request.quote_amount is None:
+        raise ValidationError("Vendor quote is missing.")
+
+    amount = Decimal(str(custom_request.quote_amount)).quantize(
+        Decimal("0.01")
+    )
+
+    if not amount.is_finite() or amount < Decimal("10.00"):
+        raise ValidationError("Invalid custom-design quote amount.")
+
+    if amount > Decimal("500000.00"):
+        raise ValidationError("Payment amount exceeds the gateway limit.")
+
+    if custom_request.delivery_method not in (
+        CustomRequest.DeliveryMethod.DELIVERY,
+        CustomRequest.DeliveryMethod.PICKUP,
+    ):
+        raise ValidationError("Invalid custom-design delivery method.")
+
+    if (
+        custom_request.delivery_method == CustomRequest.DeliveryMethod.DELIVERY
+        and not custom_request.delivery_address.strip()
+    ):
+        raise ValidationError("Delivery address is missing.")
+
+    now = timezone.now()
+
+    checkout_data = {
+        "type": "custom_design",
+        "custom_request_id": custom_request.pk,
+        "quote_amount": str(amount),
+        "delivery_method": custom_request.delivery_method,
+        "delivery_address": custom_request.delivery_address,
+        "subtotal": str(amount),
+        "discount_amount": "0.00",
+        "delivery_fee": "0.00",
+        "tip_amount": "0.00",
+        "total_amount": str(amount),
+    }
+
+    payment = Payment.objects.create(
+        user=customer,
+        transaction_id=f"RONGORA-{uuid.uuid4().hex[:22].upper()}",
+        amount=amount,
+        currency="BDT",
+        expires_at=now + RESERVATION_DURATION,
+        checkout_data=checkout_data,
+    )
+
+    custom_request.payment = payment
+    custom_request.status = CustomRequest.Status.PAYMENT_PENDING
+    custom_request.save(
+        update_fields=["payment", "status", "updated_at"]
+    )
+
+    return payment
+
+
+def _is_custom_design_payment(payment):
+    return (
+        isinstance(payment.checkout_data, dict)
+        and payment.checkout_data.get("type") == "custom_design"
+    )
+
+
 def process_successful_payment(*, payment_id, val_id):
     """
     Verify SSLCommerz payment and create an order exactly once.
@@ -819,7 +1100,7 @@ def process_successful_payment(*, payment_id, val_id):
             .get(pk=payment_id)
         )
 
-                # Another callback may have changed the payment state.
+        # Another callback may have changed the payment state.
         if payment.status == Payment.Status.REVIEW_REQUIRED:
             return None
 
@@ -869,9 +1150,170 @@ def process_successful_payment(*, payment_id, val_id):
         if (
             not gateway_amount.is_finite()
             or gateway_amount != expected_amount
-            or gateway_data.get("currency") != payment.currency
+            or str(gateway_data.get("currency", "")).upper()
+            != str(payment.currency).upper()
         ):
             raise ValidationError("Payment details do not match.")
+
+        # Custom-design payments do not use cart stock reservations.
+        if _is_custom_design_payment(payment):
+            from apps.custom_design.models import CustomRequest
+
+            checkout_data = payment.checkout_data
+
+            try:
+                custom_request_id = int(checkout_data["custom_request_id"])
+                quote_amount = Decimal(str(checkout_data["quote_amount"]))
+                subtotal = Decimal(str(checkout_data["subtotal"]))
+                discount = Decimal(str(checkout_data["discount_amount"]))
+                delivery_fee = Decimal(str(checkout_data["delivery_fee"]))
+                tip = Decimal(str(checkout_data["tip_amount"]))
+                total = Decimal(str(checkout_data["total_amount"]))
+                delivery_method = checkout_data["delivery_method"]
+                delivery_address = checkout_data["delivery_address"]
+            except (KeyError, TypeError, ValueError, InvalidOperation):
+                return mark_payment_for_review(
+                    payment=payment,
+                    gateway_data=gateway_data,
+                    val_id=val_id,
+                    reason="custom_design_snapshot_invalid",
+                )
+
+            custom_request = (
+                CustomRequest.objects
+                .select_for_update()
+                .filter(pk=custom_request_id)
+                .first()
+            )
+
+            if (
+                custom_request is None
+                or custom_request.customer_id != payment.user_id
+                or custom_request.payment_id != payment.pk
+                or custom_request.status != CustomRequest.Status.PAYMENT_PENDING
+                or custom_request.quote_amount is None
+                or not all(value.is_finite() for value in (
+                    quote_amount, subtotal, discount,
+                    delivery_fee, tip, total,
+                ))
+                or quote_amount != expected_amount
+                or quote_amount != custom_request.quote_amount
+                or subtotal != quote_amount
+                or discount != Decimal("0.00")
+                or delivery_fee != Decimal("0.00")
+                or tip != Decimal("0.00")
+                or total != quote_amount
+                or total != expected_amount
+                or delivery_method != custom_request.delivery_method
+                or delivery_address != custom_request.delivery_address
+                or delivery_method not in Order.DeliveryMethod.values
+                or (
+                    delivery_method == Order.DeliveryMethod.DELIVERY
+                    and not delivery_address.strip()
+                )
+            ):
+                return mark_payment_for_review(
+                    payment=payment,
+                    gateway_data=gateway_data,
+                    val_id=val_id,
+                    reason="custom_design_request_mismatch",
+                )
+
+            if (
+                payment.expires_at is None
+                or payment.expires_at <= timezone.now()
+            ):
+                return mark_payment_for_review(
+                    payment=payment,
+                    gateway_data=gateway_data,
+                    val_id=val_id,
+                    reason="custom_design_payment_expired",
+                )
+
+            order = Order.objects.create(
+                user=payment.user,
+                delivery_method=delivery_method,
+                delivery_address=delivery_address,
+                coupon_code="",
+                subtotal=quote_amount,
+                discount_amount=Decimal("0.00"),
+                delivery_fee=Decimal("0.00"),
+                tip_amount=Decimal("0.00"),
+                total_amount=quote_amount,
+            )
+
+            now = timezone.now()
+
+            payment.status = Payment.Status.SUCCESS
+            payment.order = order
+            payment.gateway_validation_id = val_id
+            payment.gateway_transaction_id = (
+                gateway_data.get("bank_tran_id") or None
+            )
+            payment.risk_level = risk_level
+            payment.review_reason = ""
+            payment.validated_at = now
+            payment.save(update_fields=[
+                "status", "order", "gateway_validation_id",
+                "gateway_transaction_id", "risk_level",
+                "review_reason", "validated_at", "updated_at",
+            ])
+
+            custom_request.order = order
+            custom_request.status = CustomRequest.Status.PAID
+            custom_request.save(
+                update_fields=["order", "status", "updated_at"]
+            )
+
+            return order
+
+        # Event payments must belong to an accepted invitation.
+        now = timezone.now()
+        event_invitation = None
+        checkout_snapshot = payment.checkout_data
+
+        if (
+            isinstance(checkout_snapshot, dict)
+            and checkout_snapshot.get("type") == "event"
+        ):
+            from apps.events.models import Invitation
+
+            try:
+                invitation_id = int(checkout_snapshot["invitation_id"])
+                event_id = int(checkout_snapshot["event_id"])
+            except (KeyError, TypeError, ValueError):
+                return mark_payment_for_review(
+                    payment=payment,
+                    gateway_data=gateway_data,
+                    val_id=val_id,
+                    reason="event_snapshot_invalid",
+                )
+
+            event_invitation = (
+                Invitation.objects
+                .select_for_update()
+                .select_related("event")
+                .filter(pk=invitation_id)
+                .first()
+            )
+
+            if (
+                event_invitation is None
+                or event_invitation.event_id != event_id
+                or event_invitation.invited_user_id != payment.user_id
+                or event_invitation.email.lower()
+                    != payment.user.email.strip().lower()
+                or event_invitation.status != Invitation.Status.ACCEPTED
+                or event_invitation.order_id is not None
+                or not event_invitation.event.is_active
+                or event_invitation.event.order_deadline <= now
+            ):
+                return mark_payment_for_review(
+                    payment=payment,
+                    gateway_data=gateway_data,
+                    val_id=val_id,
+                    reason="event_invitation_mismatch",
+                )
 
         # Lock stock reservation.
         try:
@@ -1011,6 +1453,19 @@ def process_successful_payment(*, payment_id, val_id):
             }
 
 
+        if event_invitation is not None:
+            if (
+                len(snapshot_quantities) != 1
+                or next(iter(snapshot_quantities.values()))["product_id"]
+                    != event_invitation.event.selected_product_id
+            ):
+                return mark_payment_for_review(
+                    payment=payment,
+                    gateway_data=gateway_data,
+                    val_id=val_id,
+                    reason="event_product_snapshot_mismatch",
+                )
+
         calculated_subtotal = calculated_subtotal.quantize(
             Decimal("0.01")
         )
@@ -1105,31 +1560,33 @@ def process_successful_payment(*, payment_id, val_id):
         reservation.status = StockReservation.Status.CONSUMED
         reservation.save(update_fields=["status", "updated_at"])
 
-        # Remove only cart items that are unchanged since checkout.
-        cart = (
-            Cart.objects
-            .select_for_update()
-            .filter(user=payment.user)
-            .first()
-        )
-
-        if cart:
-            current_items = list(
-                CartItem.objects.select_for_update()
-                .filter(cart=cart)
+        # Event checkout must never modify the customer's cart.
+        if event_invitation is None:
+            # Remove only cart items unchanged since checkout.
+            cart = (
+                Cart.objects
+                .select_for_update()
+                .filter(user=payment.user)
+                .first()
             )
 
-            for cart_item in current_items:
-                snapshot_item = snapshot_quantities.get(
-                    cart_item.variant_id
+            if cart:
+                current_items = list(
+                    CartItem.objects.select_for_update()
+                    .filter(cart=cart)
                 )
 
-                if (
-                    snapshot_item
-                    and cart_item.product_id == snapshot_item["product_id"]
-                    and cart_item.quantity == snapshot_item["quantity"]
-                ):
-                    cart_item.delete()
+                for cart_item in current_items:
+                    snapshot_item = snapshot_quantities.get(
+                        cart_item.variant_id
+                    )
+
+                    if (
+                        snapshot_item
+                        and cart_item.product_id == snapshot_item["product_id"]
+                        and cart_item.quantity == snapshot_item["quantity"]
+                    ):
+                        cart_item.delete()
 
         # Store successful payment and link the order.
         payment.status = Payment.Status.SUCCESS
@@ -1156,6 +1613,12 @@ def process_successful_payment(*, payment_id, val_id):
                 "review_reason",
             ]
         )
+
+        if event_invitation is not None:
+            event_invitation.order = order
+            event_invitation.save(
+                update_fields=["order", "updated_at"]
+            )
 
         return order
 
@@ -1187,6 +1650,57 @@ def finalize_gateway_failure(*, payment, gateway_data):
             return locked_payment.status
 
         if locked_payment.status != Payment.Status.PENDING:
+            return locked_payment.status
+
+        if _is_custom_design_payment(locked_payment):
+            from apps.custom_design.models import CustomRequest
+
+            snapshot = locked_payment.checkout_data
+            try:
+                custom_request_id = int(snapshot["custom_request_id"])
+            except (KeyError, TypeError, ValueError):
+                locked_payment.status = Payment.Status.REVIEW_REQUIRED
+                locked_payment.review_reason = "custom_design_snapshot_invalid"
+                locked_payment.save(update_fields=[
+                    "status", "review_reason", "updated_at",
+                ])
+                return locked_payment.status
+
+            custom_request = (
+                CustomRequest.objects
+                .select_for_update()
+                .filter(pk=custom_request_id)
+                .first()
+            )
+
+            if (
+                custom_request is None
+                or custom_request.payment_id != locked_payment.pk
+                or custom_request.customer_id != locked_payment.user_id
+                or custom_request.status != CustomRequest.Status.PAYMENT_PENDING
+            ):
+                locked_payment.status = Payment.Status.REVIEW_REQUIRED
+                locked_payment.review_reason = "custom_design_request_mismatch"
+                locked_payment.save(update_fields=[
+                    "status", "review_reason", "updated_at",
+                ])
+                return locked_payment.status
+
+            locked_payment.status = Payment.Status.FAILED
+            locked_payment.gateway_validation_id = (
+                gateway_data.get("val_id") or None
+            )
+            locked_payment.gateway_transaction_id = (
+                gateway_data.get("bank_tran_id") or None
+            )
+            locked_payment.save(update_fields=[
+                "status", "gateway_validation_id",
+                "gateway_transaction_id", "updated_at",
+            ])
+
+            custom_request.status = CustomRequest.Status.QUOTE_ACCEPTED
+            custom_request.save(update_fields=["status", "updated_at"])
+
             return locked_payment.status
 
         reservation = (
@@ -1394,14 +1908,61 @@ def create_sslcommerz_session(*, payment, payload):
             )
 
             if locked_payment.status == Payment.Status.PENDING:
-                locked_payment.status = Payment.Status.FAILED
-                locked_payment.save(
-                    update_fields=["status", "updated_at"]
-                )
+                if _is_custom_design_payment(locked_payment):
+                    from apps.custom_design.models import CustomRequest
 
-                release_stock_reservation(
-                    payment=locked_payment
-                )
+                    snapshot = locked_payment.checkout_data
+                    try:
+                        custom_request_id = int(
+                            snapshot["custom_request_id"]
+                        )
+                    except (KeyError, TypeError, ValueError):
+                        locked_payment.status = Payment.Status.REVIEW_REQUIRED
+                        locked_payment.review_reason = (
+                            "custom_design_snapshot_invalid"
+                        )
+                        locked_payment.save(update_fields=[
+                            "status", "review_reason", "updated_at",
+                        ])
+                    else:
+                        custom_request = (
+                            CustomRequest.objects
+                            .select_for_update()
+                            .filter(pk=custom_request_id)
+                            .first()
+                        )
+
+                        if (
+                            custom_request is None
+                            or custom_request.payment_id != locked_payment.pk
+                            or custom_request.customer_id != locked_payment.user_id
+                            or custom_request.status
+                            != CustomRequest.Status.PAYMENT_PENDING
+                        ):
+                            locked_payment.status = Payment.Status.REVIEW_REQUIRED
+                            locked_payment.review_reason = (
+                                "custom_design_request_mismatch"
+                            )
+                            locked_payment.save(update_fields=[
+                                "status", "review_reason", "updated_at",
+                            ])
+                        else:
+                            locked_payment.status = Payment.Status.FAILED
+                            locked_payment.save(update_fields=[
+                                "status", "updated_at",
+                            ])
+                            custom_request.status = (
+                                CustomRequest.Status.QUOTE_ACCEPTED
+                            )
+                            custom_request.save(update_fields=[
+                                "status", "updated_at",
+                            ])
+                else:
+                    locked_payment.status = Payment.Status.FAILED
+                    locked_payment.save(
+                        update_fields=["status", "updated_at"]
+                    )
+                    release_stock_reservation(payment=locked_payment)
 
         return {
             "status": "FAILED",
@@ -1489,20 +2050,28 @@ def create_sslcommerz_session(*, payment, payload):
                 "reused": True,
             }
 
-        reservation = (
-            StockReservation.objects
-            .select_for_update()
-            .filter(payment=locked_payment)
-            .first()
-        )
+        if _is_custom_design_payment(locked_payment):
+            reservation_invalid = (
+                locked_payment.expires_at is None
+                or locked_payment.expires_at <= timezone.now()
+            )
+        else:
+            reservation = (
+                StockReservation.objects
+                .select_for_update()
+                .filter(payment=locked_payment)
+                .first()
+            )
+            reservation_invalid = (
+                reservation is None
+                or reservation.status != StockReservation.Status.ACTIVE
+                or reservation.expires_at is None
+                or reservation.expires_at <= timezone.now()
+                or locked_payment.expires_at is None
+                or locked_payment.expires_at <= timezone.now()
+            )
 
-        if (
-            reservation is None
-            or reservation.status != StockReservation.Status.ACTIVE
-            or reservation.expires_at <= timezone.now()
-            or locked_payment.expires_at is None
-            or locked_payment.expires_at <= timezone.now()
-        ):
+        if reservation_invalid:
             locked_payment.status = Payment.Status.REVIEW_REQUIRED
             locked_payment.review_reason = (
                 "Gateway session was created, but the stock reservation "

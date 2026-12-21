@@ -29,7 +29,7 @@ class AccountsAPITestCase(TestCase):
     def test_unauthenticated_user_cannot_access_profile(self):
         response = self.client.get("/api/accounts/me/")
 
-        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.status_code, 401)
 
     def test_authenticated_user_can_view_profile(self):
         self.authenticate()
@@ -133,3 +133,97 @@ class AccountsAPITestCase(TestCase):
 
         self.assertEqual(response.status_code, 204)
         self.assertFalse(Address.objects.filter(id=address.id).exists())
+
+
+from rest_framework.test import APITestCase
+
+
+class JWTAuthenticationAPITests(APITestCase):
+    def setUp(self):
+        self.password = "StrongTestPassword123!"
+        self.user = User.objects.create_user(
+            email="jwt-user@example.com",
+            password=self.password,
+        )
+
+    def test_user_can_obtain_access_and_refresh_tokens(self):
+        response = self.client.post(
+            "/api/accounts/auth/login/",
+            {
+                "email": self.user.email,
+                "password": self.password,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("access", response.data)
+        self.assertIn("refresh", response.data)
+
+    def test_invalid_credentials_are_rejected(self):
+        response = self.client.post(
+            "/api/accounts/auth/login/",
+            {
+                "email": self.user.email,
+                "password": "WrongPassword123!",
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 401)
+
+    def test_access_token_can_access_protected_profile(self):
+        login_response = self.client.post(
+            "/api/accounts/auth/login/",
+            {
+                "email": self.user.email,
+                "password": self.password,
+            },
+            format="json",
+        )
+
+        access = login_response.data["access"]
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {access}")
+
+        response = self.client.get("/api/accounts/me/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["email"], self.user.email)
+
+    def test_refresh_token_can_generate_new_access_token(self):
+        login_response = self.client.post(
+            "/api/accounts/auth/login/",
+            {
+                "email": self.user.email,
+                "password": self.password,
+            },
+            format="json",
+        )
+
+        refresh = login_response.data["refresh"]
+
+        response = self.client.post(
+            "/api/accounts/auth/refresh/",
+            {"refresh": refresh},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("access", response.data)
+
+    def test_refresh_token_cannot_be_used_as_access_token(self):
+        login_response = self.client.post(
+            "/api/accounts/auth/login/",
+            {
+                "email": self.user.email,
+                "password": self.password,
+            },
+            format="json",
+        )
+
+        refresh = login_response.data["refresh"]
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {refresh}")
+
+        response = self.client.get("/api/accounts/me/")
+
+        self.assertEqual(response.status_code, 401)
