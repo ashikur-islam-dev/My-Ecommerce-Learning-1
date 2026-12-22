@@ -24,7 +24,7 @@ inflection==0.6.1
 jsonschema==4.26.0
 jsonschema-specifications==2025.9.1
 msgpack==1.2.4
-packaging==26.4
+packaging==26.3
 pillow==13.0.0
 psycopg==3.3.10
 psycopg-binary==3.3.10
@@ -32,7 +32,7 @@ pycparser==3.12
 PyJWT==2.15.1
 pyOpenSSL==26.5.1
 PyYAML==6.0.5
-redis==8.2.1
+redis==7.0.1
 referencing==0.37.0
 requests==2.34.2
 rpds-py==2026.9.1
